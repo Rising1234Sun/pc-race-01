@@ -1,0 +1,11 @@
+.env
+.env.*
+*.log
+*.pid
+*.key
+*secret*
+state/
+logs/
+node_modules/
+transcripts.tar.gz
+.DS_Store
