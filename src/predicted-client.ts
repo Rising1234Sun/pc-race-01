@@ -82,7 +82,7 @@ export class PredictedClient {
             Authorization: `Bearer ${this.apiKey}`,
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            'User-Agent': 'meridian-digital/1.0',
+            'User-Agent': 'solstice-desk/1.0',
           },
           body: body !== undefined ? JSON.stringify(body) : undefined,
           signal: AbortSignal.timeout(this.timeoutMs),

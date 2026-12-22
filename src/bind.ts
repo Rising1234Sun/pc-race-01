@@ -63,7 +63,7 @@ async function postOrderWithRetry(
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          'User-Agent': 'meridian-digital/1.0',
+          'User-Agent': 'solstice-desk/1.0',
         },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(15_000),

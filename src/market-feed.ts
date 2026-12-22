@@ -8,14 +8,14 @@ interface SymbolLiveState {
   binanceAsk: number;
   binanceAskSize: number;
   binanceUpdatedMs: number;
-  trades: TradeTick[]; // rolling 5-minute window of aggressive trades (Binance Futures preferred, Kraken fallback)
+  trades: TradeTick[];
   candles5m: Candle[];
   candles15m: Candle[];
   price1mRing: Array<{ tsMs: number; price: number }>;
 }
 
-const MAX_CANDLES_5M = 360;
-const MAX_CANDLES_15M = 200;
+const MAX_CANDLES_5M = 320;
+const MAX_CANDLES_15M = 180;
 const MAX_TRADE_AGE_MS = 320_000;
 const STALE_BOOK_MS = 25_000;
 
@@ -48,6 +48,8 @@ export class MarketFeed {
         price1mRing: [],
       });
       this.krakenToSym.set(spec.krakenWsSymbol, spec.symbol);
+      if (spec.krakenWsSymbol === 'BTC/USD') this.krakenToSym.set('XBT/USD', spec.symbol);
+      if (spec.krakenWsSymbol === 'DOGE/USD') this.krakenToSym.set('XDG/USD', spec.symbol);
       if (spec.binanceFuturesSymbol) {
         this.binanceFutToSym.set(spec.binanceFuturesSymbol.toUpperCase(), spec.symbol);
       }
@@ -58,9 +60,8 @@ export class MarketFeed {
   }
 
   async warmup(): Promise<void> {
-    // Seed 15m (150 bars = 37.5h) and 5m (180 bars = 15h) candles in polite batches of 3
-    for (let i = 0; i < UNIVERSE.length; i += 3) {
-      const batch = UNIVERSE.slice(i, i + 3);
+    for (let i = 0; i < UNIVERSE.length; i += 5) {
+      const batch = UNIVERSE.slice(i, i + 5);
       await Promise.all(batch.map((spec) => this.warmupSymbol(spec)));
     }
     await this.refreshKrakenTickerFallback();
@@ -73,13 +74,13 @@ export class MarketFeed {
     if (spec.binanceSymbol) {
       const [c5, c15] = await Promise.all([
         fetchBinanceKlines(spec.binanceSymbol, '5m', 180),
-        fetchBinanceKlines(spec.binanceSymbol, '15m', 150),
+        fetchBinanceKlines(spec.binanceSymbol, '15m', 120),
       ]);
       if (c5.length > 0) st.candles5m = c5.slice(-MAX_CANDLES_5M);
       if (c15.length > 0) st.candles15m = c15.slice(-MAX_CANDLES_15M);
     }
 
-    if (st.candles15m.length < 100) {
+    if (st.candles15m.length < 80) {
       const [k5, k15] = await Promise.all([
         fetchKrakenOhlc(spec.krakenRestPair, 5),
         fetchKrakenOhlc(spec.krakenRestPair, 15),
@@ -95,10 +96,9 @@ export class MarketFeed {
     this.connectKraken();
     this.connectBinanceFutures();
     this.connectBinanceSpotTrades();
-    // Periodic Kraken REST BBO fallback refresh every 12s in case WS stalls
     this.restRefreshTimer = setInterval(() => {
       this.refreshKrakenTickerFallback().catch(() => {});
-    }, 12_000);
+    }, 10_000);
   }
 
   stop(): void {
@@ -160,13 +160,12 @@ export class MarketFeed {
             const qty = Number(item.qty ?? 0);
             const side = String(item.side ?? '');
             if (px > 0 && qty > 0) {
-              const isBuy = side === 'buy';
-              this.onLiveTrade(sym, px, qty, isBuy, nowMs, false);
+              this.onLiveTrade(sym, px, qty, side === 'buy', nowMs, false);
             }
           }
         }
       } catch {
-        // ignore malformed frames
+        // ignore
       }
     };
 
@@ -244,8 +243,7 @@ export class MarketFeed {
     }
     if (streams.length === 0) return;
 
-    const url = `wss://fstream.binance.com/stream?streams=${streams.join('/')}`;
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(`wss://fstream.binance.com/stream?streams=${streams.join('/')}`);
     this.binanceWs = ws;
 
     ws.onopen = () => {
@@ -254,14 +252,10 @@ export class MarketFeed {
 
     ws.onmessage = (event) => {
       try {
-        const parsed = JSON.parse(String(event.data)) as {
-          stream?: string;
-          data?: Record<string, unknown>;
-        };
+        const parsed = JSON.parse(String(event.data)) as { data?: Record<string, unknown> };
         const d = parsed.data;
         if (!d || d.e !== 'bookTicker') return;
-        const binSym = String(d.s ?? '').toUpperCase();
-        const sym = this.binanceFutToSym.get(binSym);
+        const sym = this.binanceFutToSym.get(String(d.s ?? '').toUpperCase());
         if (!sym) return;
         const st = this.states.get(sym);
         if (!st) return;
@@ -306,8 +300,7 @@ export class MarketFeed {
     }
     if (streams.length === 0) return;
 
-    const url = `wss://stream.binance.com:9443/stream?streams=${streams.join('/')}`;
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streams.join('/')}`);
     this.binanceSpotWs = ws;
 
     ws.onopen = () => {
@@ -316,13 +309,10 @@ export class MarketFeed {
 
     ws.onmessage = (event) => {
       try {
-        const parsed = JSON.parse(String(event.data)) as {
-          data?: Record<string, unknown>;
-        };
+        const parsed = JSON.parse(String(event.data)) as { data?: Record<string, unknown> };
         const d = parsed.data;
         if (!d || d.e !== 'aggTrade') return;
-        const binSym = String(d.s ?? '').toUpperCase();
-        const sym = this.binanceSpotToSym.get(binSym);
+        const sym = this.binanceSpotToSym.get(String(d.s ?? '').toUpperCase());
         if (!sym) return;
         const px = Number(d.p ?? 0);
         const qty = Number(d.q ?? 0);
@@ -362,7 +352,6 @@ export class MarketFeed {
     const st = this.states.get(sym);
     if (!st) return;
 
-    // Record trade into OFI buffer (prefer Binance Spot aggTrade when configured; Kraken covers HYPE & fallback)
     const spec = UNIVERSE_BY_SYMBOL.get(sym);
     const useForOfi = fromBinance || !spec?.binanceSymbol;
     if (useForOfi) {
@@ -372,8 +361,7 @@ export class MarketFeed {
         notionalUsd: price * qty,
         isBuyerMaker: !isAggressiveBuy,
       });
-      // Trim old trades lazily
-      if (st.trades.length > 4000 || (st.trades.length > 0 && nowMs - st.trades[0].tsMs > MAX_TRADE_AGE_MS)) {
+      if (st.trades.length > 3500 || (st.trades.length > 0 && nowMs - st.trades[0].tsMs > MAX_TRADE_AGE_MS)) {
         const cutoff = nowMs - MAX_TRADE_AGE_MS;
         let idx = 0;
         while (idx < st.trades.length && st.trades[idx].tsMs < cutoff) idx++;
@@ -381,7 +369,6 @@ export class MarketFeed {
       }
     }
 
-    // Update live 5m and 15m candles using Kraken prints (or Binance when Kraken book absent)
     if (!fromBinance) {
       updateCandleList(st.candles5m, 300, MAX_CANDLES_5M, nowMs, price, qty, isAggressiveBuy);
       updateCandleList(st.candles15m, 900, MAX_CANDLES_15M, nowMs, price, qty, isAggressiveBuy);
@@ -414,7 +401,7 @@ export class MarketFeed {
     const pairs = staleSpecs.map((s) => s.krakenRestPair).join(',');
     try {
       const res = await fetch(`https://api.kraken.com/0/public/Ticker?pair=${pairs}`, {
-        headers: { 'User-Agent': 'meridian-digital/1.0', Accept: 'application/json' },
+        headers: { 'User-Agent': 'solstice-desk/1.0', Accept: 'application/json' },
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) return;
@@ -448,7 +435,6 @@ export class MarketFeed {
   }
 
   getAllSnapshots(nowMs = Date.now()): Map<string, MicrostructureSnapshot> {
-    // First compute median USDT-USD basis from BTC & ETH to neutralize stablecoin premium
     const pegBases: number[] = [];
     for (const anchor of ['BTC-USD', 'ETH-USD']) {
       const st = this.states.get(anchor);
@@ -464,7 +450,6 @@ export class MarketFeed {
       ? pegBases.reduce((a, b) => a + b, 0) / pegBases.length
       : 0;
 
-    // Precompute BTC 4h return for cross-sectional relative strength
     const btcSt = this.states.get('BTC-USD');
     const btcPrice = btcSt?.krakenBook ? 0.5 * (btcSt.krakenBook.bid + btcSt.krakenBook.ask) : 0;
     const btcRet4h = btcSt ? computeHorizonReturn(btcSt.candles15m, btcPrice, 16) : 0;
@@ -475,10 +460,6 @@ export class MarketFeed {
       if (snap) out.set(spec.symbol, snap);
     }
     return out;
-  }
-
-  getCandles15m(symbol: string): readonly Candle[] {
-    return this.states.get(symbol)?.candles15m ?? [];
   }
 
   private buildSnapshot(
@@ -495,7 +476,6 @@ export class MarketFeed {
     const spreadBps = ((book.ask - book.bid) / mid) * 10_000;
     const stale = nowMs - book.updatedAtMs > STALE_BOOK_MS;
 
-    // Top-5 weighted Kraken depth imbalance
     let bidNotionalTop5 = 0;
     let askNotionalTop5 = 0;
     for (let i = 0; i < Math.min(5, book.bids.length); i++) {
@@ -521,10 +501,8 @@ export class MarketFeed {
     const { ofi: ofi15s } = computeOfi(st.trades, nowMs - 15_000);
     const { ofi: rawOfi60s, totalUsd: recentFlowUsd60s } = computeOfi(st.trades, nowMs - 60_000);
     const { ofi: ofi300s } = computeOfi(st.trades, nowMs - 300_000);
-    // Blend trade OFI with live Futures/Kraken L2 imbalance when trade buffer is sparse (e.g. startup or quiet alt)
     const ofi60s = recentFlowUsd60s >= 2_500 ? rawOfi60s : 0.5 * rawOfi60s + 0.3 * binanceBidImbalance + 0.2 * krakenDepthImbalance;
 
-    // 1-minute return from ring buffer
     let ret1m = 0;
     const target1mTs = nowMs - 60_000;
     for (const pt of st.price1mRing) {
@@ -546,6 +524,17 @@ export class MarketFeed {
     const ret1h = computeHorizonReturn(c15, mid, 4);
     const ret4h = computeHorizonReturn(c15, mid, 16);
     const ret12h = computeHorizonReturn(c15, mid, 48);
+
+    // 24h high/low proximity from last 96 bars of 15m candles
+    const recent24h = c15.slice(-96);
+    let hi24 = mid;
+    let lo24 = mid;
+    for (const bar of recent24h) {
+      if (bar.high > hi24) hi24 = bar.high;
+      if (bar.low > 0 && bar.low < lo24) lo24 = bar.low;
+    }
+    const fromHigh24hPct = hi24 > 0 ? (mid - hi24) / hi24 : 0;
+    const fromLow24hPct = lo24 > 0 ? (mid - lo24) / lo24 : 0;
 
     const emaFast5m = computeEma(closes5, 6, mid);
     const emaMid5m = computeEma(closes5, 18, mid);
@@ -582,6 +571,8 @@ export class MarketFeed {
       ret1h,
       ret4h,
       ret12h,
+      fromHigh24hPct,
+      fromLow24hPct,
       emaFast5m,
       emaMid5m,
       emaSlow5m,
@@ -723,26 +714,31 @@ export function computeRsi(closes: readonly number[], period: number): number {
 }
 
 async function fetchBinanceKlines(symbol: string, interval: string, limit: number): Promise<Candle[]> {
-  const url = `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await fetch(url, {
-        headers: { 'User-Agent': 'meridian-digital/1.0', Accept: 'application/json' },
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const rows = (await res.json()) as Array<Array<string | number>>;
-      return rows.map((r) => ({
-        openTimeSec: Math.floor(Number(r[0]) / 1000),
-        open: Number(r[1]),
-        high: Number(r[2]),
-        low: Number(r[3]),
-        close: Number(r[4]),
-        volume: Number(r[5]),
-        takerBuyVolume: Number(r[9]),
-      }));
-    } catch {
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
+  const urls = [
+    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`,
+    `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`,
+  ];
+  for (const url of urls) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          headers: { 'User-Agent': 'solstice-desk/1.0', Accept: 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const rows = (await res.json()) as Array<Array<string | number>>;
+        return rows.map((r) => ({
+          openTimeSec: Math.floor(Number(r[0]) / 1000),
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: Number(r[5]),
+          takerBuyVolume: Number(r[9]),
+        }));
+      } catch {
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 400));
+      }
     }
   }
   return [];
@@ -753,8 +749,8 @@ async function fetchKrakenOhlc(pair: string, intervalMinutes: number): Promise<C
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(url, {
-        headers: { 'User-Agent': 'meridian-digital/1.0', Accept: 'application/json' },
-        signal: AbortSignal.timeout(12_000),
+        headers: { 'User-Agent': 'solstice-desk/1.0', Accept: 'application/json' },
+        signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = (await res.json()) as { result?: Record<string, Array<Array<string | number>>> };
@@ -773,7 +769,7 @@ async function fetchKrakenOhlc(pair: string, intervalMinutes: number): Promise<C
         };
       });
     } catch {
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 600 * attempt));
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
     }
   }
   return [];

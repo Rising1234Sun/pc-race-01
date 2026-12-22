@@ -1,5 +1,4 @@
 import { RACE_END_MS, RACE_START_MS, SPLIT_BOUNDARY_MS } from './config.ts';
-import type { StrategyParams } from './config.ts';
 import type { RuntimeState, SplitTracker } from './types.ts';
 
 export interface SplitRiskSnapshot {
@@ -9,17 +8,16 @@ export interface SplitRiskSnapshot {
   splitEndMs: number;
   elapsedMs: number;
   remainingMs: number;
+  raceRemainingMs: number;
   splitReturn: number;
-  splitPeakReturn: number;
-  effectiveArmReturn: number;
-  effectiveFloorReturn: number;
+  totalReturn: number;
 }
 
 /** Exact annualized MPPM(gamma) matching make.fun / Goetzmann et al. (2007). */
 export function computeAnnualizedMppm(
   splitReturns: readonly number[],
   gamma = 10,
-  rfPerSplit = 0.00006,
+  rfPerSplit = 0.00005,
   periodsPerYear = 365,
 ): number {
   if (splitReturns.length === 0) return 0;
@@ -56,11 +54,9 @@ export function syncSplitRiskState(
   state: RuntimeState,
   equity: number,
   nowMs: number,
-  params: StrategyParams,
 ): SplitRiskSnapshot {
   const { splitDay, splitStartMs, splitEndMs } = resolveSplitWindow(nowMs);
 
-  // If rolling from Split 1 -> Split 2, finalize Split 1 closeReturn
   if (splitDay === '2026-12-23' && state.splits['2026-12-22'] && state.splits['2026-12-22'].closeReturn === null) {
     const s1 = state.splits['2026-12-22'];
     s1.closeReturn = s1.openEquity > 0 ? (equity - s1.openEquity) / s1.openEquity : 0;
@@ -74,11 +70,7 @@ export function syncSplitRiskState(
       peakEquity: equity,
       currentEquity: equity,
       closeReturn: null,
-      phase: 'awaiting_entry',
-      leg1BtcPrice: 0,
-      leg1EnteredAtMs: 0,
-      profitFloorArmed: false,
-      lockedFloorReturn: null,
+      phase: 'active',
       targetWeights: {},
       exitReason: null,
     };
@@ -91,35 +83,7 @@ export function syncSplitRiskState(
   }
 
   const splitReturn = tracker.openEquity > 0 ? (equity - tracker.openEquity) / tracker.openEquity : 0;
-  const splitPeakReturn =
-    tracker.openEquity > 0 ? (tracker.peakEquity - tracker.openEquity) / tracker.openEquity : 0;
-
-  // Split-2 MPPM(gamma=10) symmetry adaptation:
-  // If Split 1 closed weak/red (< +0.10%), aim slightly higher in Split 2 to pull total MPPM firmly positive.
-  // If Split 1 banked green (>= +0.65%), keep our tight +0.75% lock arm so Split 2 locks clean symmetry!
-  let effectiveArmReturn = params.profitArmReturn;
-  let effectiveFloorReturn = params.profitFloorReturn;
-  if (splitDay === '2026-12-23') {
-    const r1 = state.splits['2026-12-22']?.closeReturn ?? 0;
-    if (r1 < 0.001) {
-      effectiveArmReturn = Math.max(params.profitArmReturn, 0.0092);
-      effectiveFloorReturn = Math.max(params.profitFloorReturn, 0.0076);
-    }
-  }
-
-  // Update armed floor ratchet monotonically once peak crosses arm threshold
-  if (splitPeakReturn >= effectiveArmReturn) {
-    tracker.profitFloorArmed = true;
-    const trailW =
-      splitPeakReturn >= params.trailHighPeakThreshold
-        ? params.trailHighWidth
-        : params.trailLowWidth;
-    const candidateFloor = Math.max(effectiveFloorReturn, splitPeakReturn - trailW);
-    tracker.lockedFloorReturn =
-      tracker.lockedFloorReturn === null
-        ? candidateFloor
-        : Math.max(tracker.lockedFloorReturn, candidateFloor);
-  }
+  const totalReturn = state.startEquity > 0 ? (equity - state.startEquity) / state.startEquity : 0;
 
   return {
     tracker,
@@ -128,9 +92,8 @@ export function syncSplitRiskState(
     splitEndMs,
     elapsedMs: Math.max(0, nowMs - splitStartMs),
     remainingMs: Math.max(0, splitEndMs - nowMs),
+    raceRemainingMs: Math.max(0, RACE_END_MS - nowMs),
     splitReturn,
-    splitPeakReturn,
-    effectiveArmReturn,
-    effectiveFloorReturn,
+    totalReturn,
   };
 }

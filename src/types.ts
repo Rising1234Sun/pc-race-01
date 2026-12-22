@@ -10,7 +10,7 @@ export interface SymbolSpec {
   readonly qtyDecimals: number;
   readonly maxSpreadBps: number;
   readonly maxSliceUsd: number;
-  readonly tier: 'core' | 'leader';
+  readonly maxWeight: number;
 }
 
 export interface BookLevel {
@@ -68,6 +68,8 @@ export interface MicrostructureSnapshot {
   ret1h: number;
   ret4h: number;
   ret12h: number;
+  fromHigh24hPct: number;
+  fromLow24hPct: number;
   emaFast5m: number;
   emaMid5m: number;
   emaSlow5m: number;
@@ -86,6 +88,7 @@ export interface MicrostructureSnapshot {
 export interface TargetAllocation {
   symbol: string;
   weight: number;
+  score: number;
   reason: string;
 }
 
@@ -105,7 +108,9 @@ export interface PredictedPosition {
   symbol: string;
   asset_class: string;
   qty: string;
+  avg_cost?: string;
   avg_entry_price?: string;
+  cost_basis?: string;
   market_value?: string;
   mark_price?: string;
   unrealized_pnl?: string;
@@ -131,7 +136,19 @@ export interface PredictedOrder {
   updated_at: string;
 }
 
-export type SplitPhase = 'awaiting_entry' | 'leg1_active' | 'full_active' | 'exiting' | 'banked_locked' | 'stopped_locked';
+export interface PositionRiskState {
+  symbol: string;
+  entryPrice: number;
+  peakPrice: number;
+  enteredAtMs: number;
+}
+
+export interface SliceCapOverride {
+  usd: number;
+  expiresAtMs: number;
+}
+
+export type SplitPhase = 'active' | 'paused_drawdown' | 'final_flattening' | 'final_locked';
 
 export interface SplitTracker {
   splitDay: '2026-12-22' | '2026-12-23';
@@ -140,10 +157,6 @@ export interface SplitTracker {
   currentEquity: number;
   closeReturn: number | null;
   phase: SplitPhase;
-  leg1BtcPrice: number;
-  leg1EnteredAtMs: number;
-  profitFloorArmed: boolean;
-  lockedFloorReturn: number | null;
   targetWeights: Record<string, number>;
   exitReason: string | null;
 }
@@ -154,6 +167,7 @@ export interface PendingOrderTracker {
   symbol: string;
   side: 'buy' | 'sell';
   limitPrice: number;
+  notionalUsd: number;
   placedAtMs: number;
 }
 
@@ -161,9 +175,14 @@ export interface RuntimeState {
   version: number;
   commit8: string;
   seq: number;
+  startEquity: number;
   totalOrdersSubmitted: number;
   totalTaggedOrders: number;
   pendingOrders: Record<string, PendingOrderTracker>;
+  positionStates: Record<string, PositionRiskState>;
+  cooldownUntilMs: Record<string, number>;
+  sliceCapOverrides: Record<string, SliceCapOverride>;
+  portfolioPauseUntilMs: number;
   splits: Record<string, SplitTracker>;
   lastSliceAtMs: Record<string, number>;
   lastTickMs: number;

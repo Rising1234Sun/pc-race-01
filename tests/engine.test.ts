@@ -1,48 +1,54 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildBindNonce, encodeBase32Lower } from '../src/bind.ts';
-import { DEFAULT_PARAMS, formatPrice, formatQty, UNIVERSE_BY_SYMBOL } from '../src/config.ts';
-import { computeAnnualizedMppm, syncSplitRiskState } from '../src/risk-mppm.ts';
-import { buildCampaignAllocations, evaluateCampaignEntry, evaluatePortfolioExit } from '../src/signals.ts';
-import { createInitialState } from '../src/state-store.ts';
-import type { MicrostructureSnapshot } from '../src/types.ts';
+import { DEFAULT_PARAMS, formatPrice, formatQty, UNIVERSE, UNIVERSE_BY_SYMBOL } from '../src/config.ts';
+import { computeAnnualizedMppm } from '../src/risk-mppm.ts';
+import {
+  evaluatePositionStops,
+  isMarketFlashCrash,
+  rankMomentumLeaders,
+  selectPortfolioPlan,
+} from '../src/signals.ts';
+import type { MicrostructureSnapshot, PositionRiskState } from '../src/types.ts';
 
 function mockSnap(symbol: string, overrides: Partial<MicrostructureSnapshot> = {}): MicrostructureSnapshot {
   return {
     symbol,
-    tsMs: Date.parse('2026-12-22T13:00:00Z'),
+    tsMs: Date.parse('2026-12-22T22:30:00Z'),
     krakenBid: 100,
-    krakenAsk: 100.02,
-    krakenMid: 100.01,
-    krakenSpreadBps: 2.0,
+    krakenAsk: 100.05,
+    krakenMid: 100.025,
+    krakenSpreadBps: 5.0,
     krakenBidNotional: 15_000,
     krakenAskNotional: 15_000,
     krakenDepthImbalance: 0.1,
-    binanceMid: 100.02,
+    binanceMid: 100.03,
     binanceBidImbalance: 0.1,
     crossVenueLeadBps: 0.5,
     ofi15s: 0.15,
     ofi60s: 0.15,
     ofi300s: 0.1,
     recentFlowUsd60s: 200_000,
-    ret1m: 0.0008,
-    ret5m: 0.002,
-    ret15m: 0.003,
-    ret1h: 0.006,
-    ret4h: 0.010,
-    ret12h: 0.015,
+    ret1m: 0.001,
+    ret5m: 0.003,
+    ret15m: 0.006,
+    ret1h: 0.015,
+    ret4h: 0.035,
+    ret12h: 0.06,
+    fromHigh24hPct: -0.01,
+    fromLow24hPct: 0.12,
     emaFast5m: 100,
     emaMid5m: 99.5,
     emaSlow5m: 99,
     emaFast15m: 99.5,
     emaSlow15m: 99,
-    atrPct5m: 0.003,
-    atrPct15m: 0.005,
-    efficiencyRatio15m: 0.5,
-    vwap4h: 99.5,
-    vwapZScore: 0.5,
-    rsi14_5m: 58,
-    relStrengthVsBtc4h: 0,
+    atrPct5m: 0.004,
+    atrPct15m: 0.010,
+    efficiencyRatio15m: 0.6,
+    vwap4h: 98,
+    vwapZScore: 1.0,
+    rsi14_5m: 62,
+    relStrengthVsBtc4h: 0.01,
     stale: false,
     ...overrides,
   };
@@ -53,120 +59,82 @@ test('deterministic bind nonce matches RFC 4648 lowercase base32 format', () => 
   const nonce = buildBindNonce(
     'predicted-crypto-race-01',
     '01a23e0b-6d95-71ef-980d-1232a79f1df5',
-    'agt_oowwebullungswpdfxomwwikae',
+    'agt_rgmjx6v55ekuksiga7gfzr4jvy',
   );
   assert.match(nonce, /^mf1:[a-z2-7]{40}$/);
   assert.equal(nonce.length, 44);
 });
 
-test('price and qty formatting respect Kraken increments', () => {
+test('25-coin universe formatting respects Kraken increments', () => {
+  assert.equal(UNIVERSE.length, 25);
   const btc = UNIVERSE_BY_SYMBOL.get('BTC-USD')!;
-  const xrp = UNIVERSE_BY_SYMBOL.get('XRP-USD')!;
-  assert.equal(formatPrice(45326.17, btc), '45326.2');
-  assert.equal(formatQty(0.123456789, btc), '0.12345678');
-  assert.equal(formatPrice(0.744524, xrp), '0.74452');
+  const zec = UNIVERSE_BY_SYMBOL.get('ZEC-USD')!;
+  const strk = UNIVERSE_BY_SYMBOL.get('STRK-USD')!;
+  assert.equal(formatPrice(49123.47, btc), '49123.5');
+  assert.equal(formatPrice(832.126, zec), '832.13');
+  assert.equal(formatPrice(0.055874, strk), '0.05587');
+  assert.equal(formatQty(1234.56789, strk), '1234.56789');
 });
 
-test('MPPM(gamma=10) rewards symmetric positive splits and penalizes lopsided loss', () => {
-  const symmetric = computeAnnualizedMppm([0.015, 0.015]);
-  const lopsided = computeAnnualizedMppm([0.05, -0.02]);
-  assert.ok(symmetric > lopsided);
-  assert.ok(symmetric > 5.0);
+test('MPPM(gamma=10) rewards symmetric dual-split gains over lopsided single-split', () => {
+  const symmetric = computeAnnualizedMppm([0.06, 0.06]);
+  const oneSplit = computeAnnualizedMppm([0.14, 0.0]);
+  assert.ok(symmetric > oneSplit);
   assert.equal(computeAnnualizedMppm([0.05, -1.0]), -100);
 });
 
-test('campaign entry deploys promptly at 94% on healthy flow and pauses only during active flush', () => {
+test('leader ranker prioritizes high-volatility strong-momentum breakout leaders over low-vol majors', () => {
+  const now = Date.parse('2026-12-22T22:30:00Z');
   const snaps = new Map<string, MicrostructureSnapshot>([
-    ['BTC-USD', mockSnap('BTC-USD', { ret4h: 0.005, ret1h: 0.004, ret1m: 0.0005, ofi60s: 0.18 })],
-    ['ETH-USD', mockSnap('ETH-USD')],
-    ['SOL-USD', mockSnap('SOL-USD')],
-    ['HYPE-USD', mockSnap('HYPE-USD', { ret4h: 0.032, ret12h: 0.035, ofi60s: 0.20 })],
+    ['BTC-USD', mockSnap('BTC-USD', { ret1h: 0.012, ret4h: 0.04, ret12h: 0.08, atrPct15m: 0.005 })],
+    ['ETH-USD', mockSnap('ETH-USD', { ret1h: 0.010, ret4h: 0.03, ret12h: 0.06, atrPct15m: 0.005 })],
+    ['ZEC-USD', mockSnap('ZEC-USD', { ret1h: 0.065, ret4h: 0.22, ret12h: 0.35, atrPct15m: 0.022, fromHigh24hPct: -0.01 })],
+    ['NEAR-USD', mockSnap('NEAR-USD', { ret1h: 0.030, ret4h: 0.09, ret12h: 0.13, atrPct15m: 0.012, fromHigh24hPct: -0.005 })],
+    ['ALGO-USD', mockSnap('ALGO-USD', { ret1h: 0.025, ret4h: 0.08, ret12h: 0.12, atrPct15m: 0.011, fromHigh24hPct: -0.01 })],
   ]);
 
-  const go = evaluateCampaignEntry(snaps, 5 * 60_000, 11 * 3_600_000, DEFAULT_PARAMS);
-  assert.equal(go.shouldEnter, true);
-  assert.equal(go.isStagedDump, false);
-  const totalWeight = go.allocations.reduce((a, b) => a + b.weight, 0);
-  assert.ok(Math.abs(totalWeight - DEFAULT_PARAMS.fullGrossTarget) < 1e-6);
-  assert.ok(go.allocations.some((a) => a.symbol === 'HYPE-USD'));
+  const ranked = rankMomentumLeaders(snaps, {}, now, new Set());
+  assert.equal(ranked[0].symbol, 'ZEC-USD');
+  assert.equal(ranked[1].symbol, 'NEAR-USD');
+  assert.equal(ranked[2].symbol, 'ALGO-USD');
 
-  // Active red flush delays entry briefly
-  snaps.set('BTC-USD', mockSnap('BTC-USD', { ret1m: -0.004, ofi60s: -0.60 }));
-  const wait = evaluateCampaignEntry(snaps, 5 * 60_000, 11 * 3_600_000, DEFAULT_PARAMS);
-  assert.equal(wait.shouldEnter, false);
+  const plan = selectPortfolioPlan(ranked, new Set(), {}, snaps, now, true, DEFAULT_PARAMS);
+  assert.equal(plan.allocations.length, 3);
+  assert.equal(plan.allocations[0].symbol, 'ZEC-USD');
+  const totalW = plan.allocations.reduce((a, b) => a + b.weight, 0);
+  assert.ok(Math.abs(totalW - DEFAULT_PARAMS.grossTarget) < 1e-6);
 });
 
-test('instant floor-lock arms at +0.75%, rides uncapped runners, and banks on trail pullback', () => {
-  const state = createInitialState('abcdef12');
-  const t0 = Date.parse('2026-12-22T13:00:00Z');
-  const snaps = new Map([['BTC-USD', mockSnap('BTC-USD')]]);
+test('wide trailing stop ignores 1.5% pullbacks and rides +12% trend, exits on 3.3% drop from peak', () => {
+  const ps: Record<string, PositionRiskState> = {
+    'ZEC-USD': { symbol: 'ZEC-USD', entryPrice: 800, peakPrice: 820, enteredAtMs: 0 },
+  };
+  // At +2.5% peak, pulls back to +1.0% (1.5% drop): must NOT exit!
+  const snapsHold1 = new Map([['ZEC-USD', mockSnap('ZEC-USD', { krakenMid: 808 })]]);
+  assert.equal(evaluatePositionStops(ps, new Set(['ZEC-USD']), snapsHold1, 8 * 3_600_000, DEFAULT_PARAMS).length, 0);
 
-  syncSplitRiskState(state, 100_000, t0, DEFAULT_PARAMS);
-  // Rally to +2.10%: arms floor well above +1.70% while still holding runner
-  const rPeak = syncSplitRiskState(state, 102_100, t0 + 600_000, DEFAULT_PARAMS);
-  assert.equal(rPeak.tracker.profitFloorArmed, true);
-  assert.ok((rPeak.tracker.lockedFloorReturn ?? 0) >= 0.017);
+  // At +14% peak ($912), pulls back 2.0% ($893.76): trail width is 3.2% so must STILL HOLD!
+  ps['ZEC-USD'].peakPrice = 912;
+  const snapsHold2 = new Map([['ZEC-USD', mockSnap('ZEC-USD', { krakenMid: 894 })]]);
+  assert.equal(evaluatePositionStops(ps, new Set(['ZEC-USD']), snapsHold2, 8 * 3_600_000, DEFAULT_PARAMS).length, 0);
 
-  const holdEval = evaluatePortfolioExit(
-    rPeak.tracker,
-    rPeak.splitReturn,
-    rPeak.splitPeakReturn,
-    8 * 3_600_000,
-    snaps,
-    rPeak.effectiveArmReturn,
-    rPeak.effectiveFloorReturn,
-    DEFAULT_PARAMS,
-  );
-  assert.equal(holdEval.shouldExit, false);
-
-  // Pull back from +2.10% to +1.72% triggers runner profit bank!
-  const rPull = syncSplitRiskState(state, 101_720, t0 + 900_000, DEFAULT_PARAMS);
-  const bankEval = evaluatePortfolioExit(
-    rPull.tracker,
-    rPull.splitReturn,
-    rPull.splitPeakReturn,
-    8 * 3_600_000,
-    snaps,
-    rPull.effectiveArmReturn,
-    rPull.effectiveFloorReturn,
-    DEFAULT_PARAMS,
-  );
-  assert.equal(bankEval.shouldExit, true);
-  assert.equal(bankEval.lockAsBanked, true);
+  // Pulls back 3.4% from $912 ($880.9): exits cleanly locking ~+10% gain!
+  const snapsExit = new Map([['ZEC-USD', mockSnap('ZEC-USD', { krakenMid: 880.5 })]]);
+  const exits = evaluatePositionStops(ps, new Set(['ZEC-USD']), snapsExit, 8 * 3_600_000, DEFAULT_PARAMS);
+  assert.equal(exits.length, 1);
+  assert.equal(exits[0].isStopOut, false);
 });
 
-test('cross-venue sudden dump front-runner banks profit early when Binance flushes', () => {
-  const state = createInitialState('abcdef12');
-  const t0 = Date.parse('2026-12-22T13:00:00Z');
-  syncSplitRiskState(state, 100_000, t0, DEFAULT_PARAMS);
-  const rGain = syncSplitRiskState(state, 100_820, t0 + 600_000, DEFAULT_PARAMS);
-
-  const dumpSnaps = new Map([
-    ['BTC-USD', mockSnap('BTC-USD', { ofi60s: -0.68, crossVenueLeadBps: -7.5 })],
+test('hard stop exits at -3.6% and flash crash detector blocks new buys', () => {
+  const ps: Record<string, PositionRiskState> = {
+    'NEAR-USD': { symbol: 'NEAR-USD', entryPrice: 2.30, peakPrice: 2.32, enteredAtMs: 0 },
+  };
+  const snapsStop = new Map([
+    ['NEAR-USD', mockSnap('NEAR-USD', { krakenMid: 2.215 })],
+    ['BTC-USD', mockSnap('BTC-USD', { ret1m: -0.007, ret5m: -0.015 })],
   ]);
-  const exitDec = evaluatePortfolioExit(
-    rGain.tracker,
-    rGain.splitReturn,
-    rGain.splitPeakReturn,
-    6 * 3_600_000,
-    dumpSnaps,
-    rGain.effectiveArmReturn,
-    rGain.effectiveFloorReturn,
-    DEFAULT_PARAMS,
-  );
-  assert.equal(exitDec.shouldExit, true);
-  assert.equal(exitDec.lockAsBanked, true);
-  assert.match(exitDec.reason, /cross_venue_dump_bank/);
-});
-
-test('allocation falls back cleanly to 100% core when no leader qualifies', () => {
-  const snaps = new Map([
-    ['BTC-USD', mockSnap('BTC-USD', { ret4h: 0.01 })],
-    ['ETH-USD', mockSnap('ETH-USD', { ret4h: 0.01 })],
-    ['SOL-USD', mockSnap('SOL-USD', { ret4h: 0.01 })],
-    ['ZEC-USD', mockSnap('ZEC-USD', { ret4h: -0.02, ret12h: -0.03 })],
-  ]);
-  const allocs = buildCampaignAllocations(snaps, 0.94, DEFAULT_PARAMS);
-  assert.equal(allocs.length, 3);
-  assert.ok(!allocs.some((a) => a.symbol === 'ZEC-USD'));
+  const exits = evaluatePositionStops(ps, new Set(['NEAR-USD']), snapsStop, 6 * 3_600_000, DEFAULT_PARAMS);
+  assert.equal(exits.length, 1);
+  assert.equal(exits[0].isStopOut, true);
+  assert.equal(isMarketFlashCrash(snapsStop).flushing, true);
 });
