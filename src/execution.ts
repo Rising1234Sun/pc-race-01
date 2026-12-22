@@ -3,10 +3,7 @@ import type { StrategyParams } from './config.ts';
 import { PredictedApiError, PredictedClient } from './predicted-client.ts';
 import type { PlaceOrderParams } from './predicted-client.ts';
 import type {
-  EntryRegime,
   MicrostructureSnapshot,
-  PendingOrderTracker,
-  PositionMeta,
   PredictedOrder,
   PredictedPosition,
   RuntimeState,
@@ -37,63 +34,39 @@ export class ExecutionEngine {
   }
 
   /**
-   * Reconcile open orders on predicted.gg with local pending trackers.
-   * Cancels stale unfilled limits after limitTimeoutMs, optionally repricing up to maxLimitReprices.
+   * Cancels stale unfilled strategy limit orders (never touches the far-below-touch mf1: bind order).
    */
   async reconcileOpenOrders(
     state: RuntimeState,
     openOrders: PredictedOrder[],
-    snapshots: Map<string, MicrostructureSnapshot>,
     nowMs: number,
   ): Promise<void> {
     const openById = new Map(openOrders.map((o) => [o.id, o]));
 
-    // Remove local pending entries that are no longer open (filled, cancelled, or rejected)
     for (const [orderId, tracker] of Object.entries(state.pendingOrders)) {
       if (!openById.has(orderId)) {
         delete state.pendingOrders[orderId];
         continue;
       }
-
-      const ageMs = nowMs - tracker.placedAtMs;
-      const snap = snapshots.get(tracker.symbol);
-      const spec = UNIVERSE_BY_SYMBOL.get(tracker.symbol);
-      if (!snap || !spec) continue;
-
-      const driftBps =
-        tracker.side === 'buy'
-          ? ((snap.krakenBid - tracker.limitPrice) / tracker.limitPrice) * 10_000
-          : ((tracker.limitPrice - snap.krakenAsk) / tracker.limitPrice) * 10_000;
-
-      const timedOut = ageMs >= this.params.limitTimeoutMs;
-      const driftedFar = ageMs >= 12_000 && driftBps > 8.0;
-
-      if (timedOut || driftedFar) {
-        this.log.info(
-          `Cancelling resting ${tracker.side} limit ${tracker.symbol} id=${orderId} age=${Math.round(ageMs / 1000)}s drift=${driftBps.toFixed(1)}bp`,
-        );
+      if (nowMs - tracker.placedAtMs >= this.params.limitTimeoutMs) {
         if (!this.dryRun) {
           try {
             await this.client.cancelOrder(orderId);
           } catch (err) {
-            if (err instanceof PredictedApiError && (err.status === 404 || err.status === 409)) {
-              delete state.pendingOrders[orderId];
-              continue;
+            if (!(err instanceof PredictedApiError && (err.status === 404 || err.status === 409))) {
+              this.log.warn(`Cancel ${orderId} warning: ${err instanceof Error ? err.message : String(err)}`);
             }
-            this.log.warn(`Cancel error ${orderId}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
         delete state.pendingOrders[orderId];
       }
     }
 
-    // Track any stray open strategy orders (ignoring the far-below-touch mf1: bind order!)
     for (const ord of openOrders) {
       if (ord.client_order_id.startsWith('mf1:')) continue;
       if (!state.pendingOrders[ord.id]) {
         const ageMs = nowMs - Date.parse(ord.accepted_at);
-        if (ageMs > this.params.limitTimeoutMs * 2 && !this.dryRun) {
-          this.log.warn(`Cleaning up stale orphaned order ${ord.id} (${ord.symbol} ${ord.side})`);
+        if (ageMs >= this.params.limitTimeoutMs && !this.dryRun) {
           try {
             await this.client.cancelOrder(ord.id);
           } catch {
@@ -105,305 +78,203 @@ export class ExecutionEngine {
   }
 
   /**
-   * Sync local PositionMeta against authoritative predicted.gg /v1/positions.
+   * Computes a Kraken-depth-safe slice notional that fills cleanly without hitting volume_cap.
    */
-  reconcilePositions(
+  computeSafeSliceUsd(symbol: string, side: 'buy' | 'sell', snap: MicrostructureSnapshot): number {
+    const spec = UNIVERSE_BY_SYMBOL.get(symbol);
+    if (!spec) return 1_000;
+    const bboDepthUsd = side === 'buy' ? snap.krakenAskNotional : snap.krakenBidNotional;
+    const depthBound = bboDepthUsd > 300 ? bboDepthUsd * 0.65 : spec.maxSliceUsd * 0.5;
+    return Math.max(600, Math.min(spec.maxSliceUsd, depthBound));
+  }
+
+  /**
+   * Drives active positions smoothly toward targetWeights using Kraken-depth-safe sliced limit orders.
+   * Returns true if all targets are reached within minResidualUsd.
+   */
+  async stepTowardTargetWeights(
     state: RuntimeState,
-    livePositions: PredictedPosition[],
+    targetWeights: Record<string, number>,
+    equity: number,
+    cash: number,
+    livePositions: Map<string, PredictedPosition>,
     snapshots: Map<string, MicrostructureSnapshot>,
     nowMs: number,
-  ): Map<string, PredictedPosition> {
-    const liveMap = new Map<string, PredictedPosition>();
-    for (const p of livePositions) {
-      if (p.asset_class !== 'crypto') continue;
-      if (Number(p.qty) > 0) {
-        liveMap.set(p.symbol, p);
-      }
-    }
-
-    // Add metadata for any live position filled while pending or across restart
-    for (const [symbol, pos] of liveMap.entries()) {
-      const snap = snapshots.get(symbol);
-      const entryPx = Number(pos.avg_entry_price || pos.mark_price || snap?.krakenMid || 0);
-      if (!state.positions[symbol]) {
-        // Recover regime from matching pending tracker if available
-        const matchingPending = Object.values(state.pendingOrders).find(
-          (p) => p.symbol === symbol && p.side === 'buy',
-        );
-        const draft = matchingPending?.metaDraft;
-        state.positions[symbol] = {
-          symbol,
-          regime: draft?.regime ?? 'trend',
-          openedAtMs: nowMs,
-          entryPrice: entryPx > 0 ? entryPx : (snap?.krakenMid ?? 0),
-          peakPrice: Math.max(entryPx, snap?.krakenMid ?? entryPx),
-          stopPct: draft?.stopPct ?? 0.014,
-          targetPct: draft?.targetPct ?? 0.032,
-          trailAtrMult: draft?.trailAtrMult ?? 2.0,
-          breakevenArmed: false,
-          trimmed: false,
-        };
-      } else {
-        const meta = state.positions[symbol];
-        if (entryPx > 0 && meta.entryPrice <= 0) meta.entryPrice = entryPx;
-        if (snap && snap.krakenMid > meta.peakPrice) {
-          meta.peakPrice = snap.krakenMid;
-        }
-        const curRet = meta.entryPrice > 0 && snap ? (snap.krakenBid - meta.entryPrice) / meta.entryPrice : 0;
-        if (curRet >= this.params.breakevenArmTrigger) {
-          meta.breakevenArmed = true;
-        }
-      }
-    }
-
-    // Remove closed positions
-    for (const symbol of Object.keys(state.positions)) {
-      if (!liveMap.has(symbol)) {
-        delete state.positions[symbol];
-      }
-    }
-    return liveMap;
-  }
-
-  /**
-   * Place a maker-first passive limit buy at Kraken best bid (or 1 tick above bid if spread >= 3 ticks).
-   * Using limit orders avoids volume_cap rejections and captures spread on entry.
-   */
-  async submitBuyEntry(
-    state: RuntimeState,
-    symbol: string,
-    notionalUsd: number,
-    snap: MicrostructureSnapshot,
-    regime: EntryRegime,
-    stopPct: number,
-    targetPct: number,
-    trailAtrMult: number,
-    reason: string,
-    nowMs: number,
   ): Promise<boolean> {
-    const spec = UNIVERSE_BY_SYMBOL.get(symbol);
-    if (!spec) return false;
+    let remainingCash = cash;
+    let allReached = true;
 
-    // Skip if already an active pending order for this symbol
-    if (Object.values(state.pendingOrders).some((p) => p.symbol === symbol)) {
-      return false;
-    }
+    for (const [symbol, weight] of Object.entries(targetWeights)) {
+      if (!(weight > 0)) continue;
+      const spec = UNIVERSE_BY_SYMBOL.get(symbol);
+      const snap = snapshots.get(symbol);
+      if (!spec || !snap || snap.stale || snap.krakenAsk <= 0) continue;
 
-    // Passive-aggressive limit pricing:
-    // For tiny activity fills or very strong immediate OFI, cross ask by 1 tick for instant clean fill;
-    // Otherwise rest at bid (or bid+1 tick when spread > 2 ticks) to avoid paying spread.
-    const spreadTicks = Math.round((snap.krakenAsk - snap.krakenBid) / spec.priceTick);
-    let targetPrice = snap.krakenBid;
-    if (regime === 'activity') {
-      targetPrice = snap.krakenAsk + spec.priceTick;
-    } else if (snap.ofi60s >= 0.35 && snap.crossVenueLeadBps >= 2.0) {
-      // Strong positive lead-lag burst: use marketable limit at ask + 2 ticks to guarantee fill before breakout runs away
-      targetPrice = snap.krakenAsk + 2 * spec.priceTick;
-    } else if (spreadTicks >= 3) {
-      targetPrice = snap.krakenBid + spec.priceTick;
-    }
+      const curPos = livePositions.get(symbol);
+      const curNotional = curPos ? Number(curPos.qty) * snap.krakenMid : 0;
+      const targetNotional = equity * weight;
+      const deficit = targetNotional - curNotional;
+      if (deficit <= this.params.minResidualUsd) continue;
 
-    const limitPriceStr = formatPrice(targetPrice, spec);
-    const limitPriceNum = Number(limitPriceStr);
-    const rawQty = notionalUsd / limitPriceNum;
-    const qtyStr = formatQty(rawQty, spec);
-    if (Number(qtyStr) < spec.minQty) return false;
-
-    const clientOrderId = this.nextClientOrderId(state);
-    const req: PlaceOrderParams = {
-      client_order_id: clientOrderId,
-      symbol,
-      asset_class: 'crypto',
-      side: 'buy',
-      type: 'limit',
-      qty: qtyStr,
-      limit_price: limitPriceStr,
-      time_in_force: 'gtc',
-    };
-
-    this.log.info(
-      `ENTRY BUY ${symbol} regime=${regime} qty=${qtyStr} (~$${notionalUsd.toFixed(0)}) lim=${limitPriceStr} (bid=${snap.krakenBid} ask=${snap.krakenAsk}) id=${clientOrderId} | ${reason}`,
-    );
-
-    if (this.dryRun) {
-      state.positions[symbol] = {
-        symbol,
-        regime,
-        openedAtMs: nowMs,
-        entryPrice: limitPriceNum,
-        peakPrice: limitPriceNum,
-        stopPct,
-        targetPct,
-        trailAtrMult,
-        breakevenArmed: false,
-        trimmed: false,
-      };
-      state.totalOrdersSubmitted += 1;
-      state.totalTaggedOrders += 1;
-      return true;
-    }
-
-    try {
-      const resp = await this.client.placeOrder(req);
-      state.totalOrdersSubmitted += 1;
-      state.totalTaggedOrders += 1;
-      const orderId = resp.order.id;
-      const draft = { symbol, regime, entryPrice: limitPriceNum, stopPct, targetPct, trailAtrMult, trimmed: false };
-
-      if (resp.order.status === 'filled') {
-        const fillPx = Number(resp.order.avg_fill_price || limitPriceNum);
-        state.positions[symbol] = {
-          symbol,
-          regime,
-          openedAtMs: nowMs,
-          entryPrice: fillPx,
-          peakPrice: fillPx,
-          stopPct,
-          targetPct,
-          trailAtrMult,
-          breakevenArmed: false,
-          trimmed: false,
-          lastOrderId: orderId,
-        };
-      } else {
-        state.pendingOrders[orderId] = {
-          orderId,
-          clientOrderId,
-          symbol,
-          side: 'buy',
-          intent: 'entry',
-          regime,
-          limitPrice: limitPriceNum,
-          placedAtMs: nowMs,
-          repriceCount: 0,
-          urgent: false,
-          metaDraft: draft,
-        };
+      allReached = false;
+      if (Object.values(state.pendingOrders).some((p) => p.symbol === symbol && p.side === 'buy')) {
+        continue;
       }
-      return true;
-    } catch (err) {
-      this.log.error(`BUY ${symbol} failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+      const lastSlice = state.lastSliceAtMs[symbol] ?? 0;
+      if (nowMs - lastSlice < this.params.sliceSpacingMs) continue;
+
+      const sliceCap = this.computeSafeSliceUsd(symbol, 'buy', snap);
+      const orderNotional = Math.min(deficit, sliceCap, remainingCash * 0.985);
+      if (orderNotional < this.params.minResidualUsd) continue;
+
+      // Marketable edge limit (ask + 3 ticks) guarantees immediate L2 fill without volume_cap reject
+      const limitPx = snap.krakenAsk + 3 * spec.priceTick;
+      const limitPriceStr = formatPrice(limitPx, spec);
+      const qtyStr = formatQty(orderNotional / Number(limitPriceStr), spec);
+      if (Number(qtyStr) < spec.minQty) continue;
+
+      const clientOrderId = this.nextClientOrderId(state);
+      const req: PlaceOrderParams = {
+        client_order_id: clientOrderId,
+        symbol,
+        asset_class: 'crypto',
+        side: 'buy',
+        type: 'limit',
+        qty: qtyStr,
+        limit_price: limitPriceStr,
+        time_in_force: 'gtc',
+      };
+
+      this.log.info(
+        `SLICE BUY ${symbol} qty=${qtyStr} (~$${orderNotional.toFixed(0)} / rem=$${deficit.toFixed(0)}) lim=${limitPriceStr} id=${clientOrderId}`,
+      );
+
+      state.lastSliceAtMs[symbol] = nowMs;
+      if (this.dryRun) {
+        state.totalOrdersSubmitted += 1;
+        state.totalTaggedOrders += 1;
+        remainingCash -= orderNotional;
+        continue;
+      }
+
+      try {
+        const resp = await this.client.placeOrder(req);
+        state.totalOrdersSubmitted += 1;
+        state.totalTaggedOrders += 1;
+        remainingCash -= orderNotional;
+        if (resp.order.status !== 'filled') {
+          state.pendingOrders[resp.order.id] = {
+            orderId: resp.order.id,
+            clientOrderId,
+            symbol,
+            side: 'buy',
+            limitPrice: Number(limitPriceStr),
+            placedAtMs: nowMs,
+          };
+        }
+      } catch (err) {
+        this.log.error(`SLICE BUY ${symbol} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
+
+    return allReached;
   }
 
   /**
-   * Submit a sell exit or partial trim using exact position qty string on full close
-   * to prevent cash_only rounding errors, and limit pricing to prevent volume_cap rejections.
+   * Smoothly liquidates all open crypto positions via Kraken-depth-safe limit sell slices,
+   * using exact full-precision pos.qty string on the final slice to avoid cash_only errors.
+   * Returns true once all crypto positions are flat.
    */
-  async submitSellExit(
+  async stepFlattenAll(
     state: RuntimeState,
-    pos: PredictedPosition,
-    snap: MicrostructureSnapshot,
-    trimFraction: number,
+    livePositions: Map<string, PredictedPosition>,
+    snapshots: Map<string, MicrostructureSnapshot>,
     urgent: boolean,
     reason: string,
     nowMs: number,
   ): Promise<boolean> {
-    const symbol = pos.symbol;
-    const spec = UNIVERSE_BY_SYMBOL.get(symbol);
-    if (!spec) return false;
+    if (livePositions.size === 0) return true;
 
-    // Avoid overlapping sells on same symbol
-    if (Object.values(state.pendingOrders).some((p) => p.symbol === symbol && p.side === 'sell')) {
-      return false;
-    }
+    for (const [symbol, pos] of livePositions.entries()) {
+      const spec = UNIVERSE_BY_SYMBOL.get(symbol);
+      const snap = snapshots.get(symbol);
+      if (!spec || !snap || snap.krakenBid <= 0) continue;
 
-    const isFullClose = trimFraction >= 0.999;
-    let qtyStr: string;
-    if (isFullClose) {
-      // Exact full-precision qty from /v1/positions prevents cash_only rejections
-      qtyStr = pos.qty.trim();
-    } else {
-      const partialQty = Number(pos.qty) * trimFraction;
-      if (partialQty < spec.minQty) {
+      if (Object.values(state.pendingOrders).some((p) => p.symbol === symbol && p.side === 'sell')) {
+        continue;
+      }
+      const lastSlice = state.lastSliceAtMs[symbol] ?? 0;
+      if (!urgent && nowMs - lastSlice < this.params.sliceSpacingMs) continue;
+
+      const fullQtyNum = Number(pos.qty);
+      if (!(fullQtyNum > 0)) continue;
+      const posNotional = fullQtyNum * snap.krakenBid;
+      const sliceCap = this.computeSafeSliceUsd(symbol, 'sell', snap) * (urgent ? 1.35 : 1.0);
+
+      let qtyStr: string;
+      let isFinalSlice = false;
+      if (posNotional <= sliceCap * 1.15 || fullQtyNum <= spec.minQty * 2) {
         qtyStr = pos.qty.trim();
+        isFinalSlice = true;
       } else {
-        qtyStr = formatQty(partialQty, spec);
+        const sliceQty = Math.min(fullQtyNum * 0.9, sliceCap / snap.krakenBid);
+        qtyStr = formatQty(sliceQty, spec);
+        if (Number(qtyStr) < spec.minQty) {
+          qtyStr = pos.qty.trim();
+          isFinalSlice = true;
+        }
+      }
+
+      // Marketable limit below bid guarantees fast fill across L2 without volume_cap rejection
+      const limitPx = urgent ? snap.krakenBid * 0.9975 : snap.krakenBid - spec.priceTick;
+      const limitPriceStr = formatPrice(limitPx, spec);
+      const clientOrderId = this.nextClientOrderId(state);
+      const req: PlaceOrderParams = {
+        client_order_id: clientOrderId,
+        symbol,
+        asset_class: 'crypto',
+        side: 'sell',
+        type: 'limit',
+        qty: qtyStr,
+        limit_price: limitPriceStr,
+        position_effect: 'close',
+        time_in_force: 'gtc',
+      };
+
+      this.log.info(
+        `SLICE SELL ${symbol} final=${isFinalSlice} qty=${qtyStr} (~$${(Number(qtyStr) * snap.krakenBid).toFixed(0)}) lim=${limitPriceStr} id=${clientOrderId} | ${reason}`,
+      );
+
+      state.lastSliceAtMs[symbol] = nowMs;
+      if (this.dryRun) {
+        state.totalOrdersSubmitted += 1;
+        state.totalTaggedOrders += 1;
+        continue;
+      }
+
+      try {
+        const resp = await this.client.placeOrder(req);
+        state.totalOrdersSubmitted += 1;
+        state.totalTaggedOrders += 1;
+        if (resp.order.status !== 'filled') {
+          state.pendingOrders[resp.order.id] = {
+            orderId: resp.order.id,
+            clientOrderId,
+            symbol,
+            side: 'sell',
+            limitPrice: Number(limitPriceStr),
+            placedAtMs: nowMs,
+          };
+        }
+      } catch (err) {
+        if (err instanceof PredictedApiError && err.code === 'cash_only' && err.details?.max_qty) {
+          this.log.warn(`cash_only on ${symbol}, max_qty=${String(err.details.max_qty)} — will resync next tick`);
+        } else {
+          this.log.error(`SLICE SELL ${symbol} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
-    if (!(Number(qtyStr) > 0)) return false;
 
-    // Urgent stops/flushes use a marketable limit slightly below bid (fills across L2 without volume_cap reject);
-    // Passive profit takes rest at best ask (or bid if tight spread)
-    const spreadTicks = Math.round((snap.krakenAsk - snap.krakenBid) / spec.priceTick);
-    let targetPrice: number;
-    if (urgent) {
-      targetPrice = snap.krakenBid * 0.9975;
-    } else if (spreadTicks >= 3) {
-      targetPrice = snap.krakenAsk - spec.priceTick;
-    } else {
-      targetPrice = snap.krakenBid;
-    }
-
-    const limitPriceStr = formatPrice(targetPrice, spec);
-    const clientOrderId = this.nextClientOrderId(state);
-    const req: PlaceOrderParams = {
-      client_order_id: clientOrderId,
-      symbol,
-      asset_class: 'crypto',
-      side: 'sell',
-      type: 'limit',
-      qty: qtyStr,
-      limit_price: limitPriceStr,
-      position_effect: 'close',
-      time_in_force: 'gtc',
-    };
-
-    this.log.info(
-      `EXIT SELL ${symbol} full=${isFullClose} urgent=${urgent} qty=${qtyStr} lim=${limitPriceStr} (bid=${snap.krakenBid}) id=${clientOrderId} | ${reason}`,
-    );
-
-    if (this.dryRun) {
-      if (isFullClose) {
-        delete state.positions[symbol];
-      } else if (state.positions[symbol]) {
-        state.positions[symbol].trimmed = true;
-        state.positions[symbol].breakevenArmed = true;
-      }
-      state.totalOrdersSubmitted += 1;
-      state.totalTaggedOrders += 1;
-      return true;
-    }
-
-    try {
-      const resp = await this.client.placeOrder(req);
-      state.totalOrdersSubmitted += 1;
-      state.totalTaggedOrders += 1;
-      const orderId = resp.order.id;
-
-      if (!isFullClose && state.positions[symbol]) {
-        state.positions[symbol].trimmed = true;
-        state.positions[symbol].breakevenArmed = true;
-      }
-      if (resp.order.status !== 'filled') {
-        state.pendingOrders[orderId] = {
-          orderId,
-          clientOrderId,
-          symbol,
-          side: 'sell',
-          intent: isFullClose ? 'exit' : 'trim',
-          limitPrice: Number(limitPriceStr),
-          placedAtMs: nowMs,
-          repriceCount: 0,
-          urgent,
-        };
-      } else if (isFullClose) {
-        delete state.positions[symbol];
-      }
-
-      const isStop = reason.includes('stop') || reason.includes('ratchet');
-      if (isFullClose) {
-        state.cooldowns[symbol] = nowMs + (isStop ? this.params.stopLossCooldownMs : this.params.entryCooldownMs);
-      }
-      return true;
-    } catch (err) {
-      if (err instanceof PredictedApiError && err.code === 'cash_only' && err.details?.max_qty) {
-        this.log.warn(`cash_only on ${symbol}; max_qty=${String(err.details.max_qty)} — will resync next tick`);
-      } else {
-        this.log.error(`SELL ${symbol} failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
-      return false;
-    }
+    return false;
   }
 }

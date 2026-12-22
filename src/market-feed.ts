@@ -464,14 +464,14 @@ export class MarketFeed {
       ? pegBases.reduce((a, b) => a + b, 0) / pegBases.length
       : 0;
 
-    // Precompute BTC 1h return for cross-sectional relative strength
+    // Precompute BTC 4h return for cross-sectional relative strength
     const btcSt = this.states.get('BTC-USD');
     const btcPrice = btcSt?.krakenBook ? 0.5 * (btcSt.krakenBook.bid + btcSt.krakenBook.ask) : 0;
-    const btcRet1h = btcSt ? computeHorizonReturn(btcSt.candles15m, btcPrice, 4) : 0;
+    const btcRet4h = btcSt ? computeHorizonReturn(btcSt.candles15m, btcPrice, 16) : 0;
 
     const out = new Map<string, MicrostructureSnapshot>();
     for (const spec of UNIVERSE) {
-      const snap = this.buildSnapshot(spec.symbol, nowMs, medianPegBps, btcRet1h);
+      const snap = this.buildSnapshot(spec.symbol, nowMs, medianPegBps, btcRet4h);
       if (snap) out.set(spec.symbol, snap);
     }
     return out;
@@ -485,7 +485,7 @@ export class MarketFeed {
     symbol: string,
     nowMs: number,
     medianPegBps: number,
-    btcRet1h: number,
+    btcRet4h: number,
   ): MicrostructureSnapshot | null {
     const st = this.states.get(symbol);
     if (!st || !st.krakenBook) return null;
@@ -545,6 +545,7 @@ export class MarketFeed {
     const ret15m = computeHorizonReturn(c15, mid, 1);
     const ret1h = computeHorizonReturn(c15, mid, 4);
     const ret4h = computeHorizonReturn(c15, mid, 16);
+    const ret12h = computeHorizonReturn(c15, mid, 48);
 
     const emaFast5m = computeEma(closes5, 6, mid);
     const emaMid5m = computeEma(closes5, 18, mid);
@@ -580,6 +581,7 @@ export class MarketFeed {
       ret15m,
       ret1h,
       ret4h,
+      ret12h,
       emaFast5m,
       emaMid5m,
       emaSlow5m,
@@ -591,7 +593,7 @@ export class MarketFeed {
       vwap4h,
       vwapZScore,
       rsi14_5m,
-      relStrengthVsBtc1h: ret1h - btcRet1h,
+      relStrengthVsBtc4h: ret4h - btcRet4h,
       stale,
     };
   }

@@ -4,16 +4,14 @@ import type { RuntimeState } from './types.ts';
 
 export function createInitialState(commit8: string): RuntimeState {
   return {
-    version: 1,
+    version: 2,
     commit8,
     seq: 0,
     totalOrdersSubmitted: 0,
     totalTaggedOrders: 0,
-    knownFillIds: [],
-    positions: {},
     pendingOrders: {},
-    cooldowns: {},
     splits: {},
+    lastSliceAtMs: {},
     lastTickMs: 0,
   };
 }
@@ -35,12 +33,11 @@ export class StateStore {
     return {
       ...base,
       ...parsed,
+      version: 2,
       commit8,
-      positions: parsed.positions ?? {},
       pendingOrders: parsed.pendingOrders ?? {},
-      cooldowns: parsed.cooldowns ?? {},
       splits: parsed.splits ?? {},
-      knownFillIds: Array.isArray(parsed.knownFillIds) ? parsed.knownFillIds.slice(-500) : [],
+      lastSliceAtMs: parsed.lastSliceAtMs ?? {},
     };
   }
 

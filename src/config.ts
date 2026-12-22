@@ -21,8 +21,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.00006,
     qtyDecimals: 8,
     maxSpreadBps: 4.0,
+    maxSliceUsd: 4_500,
     tier: 'core',
-    weightCap: 0.28,
   },
   {
     symbol: 'ETH-USD',
@@ -35,8 +35,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.002,
     qtyDecimals: 8,
     maxSpreadBps: 5.0,
+    maxSliceUsd: 3_500,
     tier: 'core',
-    weightCap: 0.26,
   },
   {
     symbol: 'SOL-USD',
@@ -49,22 +49,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.05,
     qtyDecimals: 8,
     maxSpreadBps: 6.5,
+    maxSliceUsd: 2_500,
     tier: 'core',
-    weightCap: 0.24,
-  },
-  {
-    symbol: 'XRP-USD',
-    krakenWsSymbol: 'XRP/USD',
-    krakenRestPair: 'XXRPZUSD',
-    binanceSymbol: 'XRPUSDT',
-    binanceFuturesSymbol: 'XRPUSDT',
-    priceTick: 0.00001,
-    priceDecimals: 5,
-    minQty: 4,
-    qtyDecimals: 6,
-    maxSpreadBps: 6.5,
-    tier: 'beta',
-    weightCap: 0.20,
   },
   {
     symbol: 'HYPE-USD',
@@ -77,8 +63,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.06,
     qtyDecimals: 6,
     maxSpreadBps: 7.5,
-    tier: 'beta',
-    weightCap: 0.18,
+    maxSliceUsd: 1_200,
+    tier: 'leader',
   },
   {
     symbol: 'ZEC-USD',
@@ -91,8 +77,22 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.004,
     qtyDecimals: 6,
     maxSpreadBps: 8.5,
-    tier: 'beta',
-    weightCap: 0.16,
+    maxSliceUsd: 1_000,
+    tier: 'leader',
+  },
+  {
+    symbol: 'XRP-USD',
+    krakenWsSymbol: 'XRP/USD',
+    krakenRestPair: 'XXRPZUSD',
+    binanceSymbol: 'XRPUSDT',
+    binanceFuturesSymbol: 'XRPUSDT',
+    priceTick: 0.00001,
+    priceDecimals: 5,
+    minQty: 4,
+    qtyDecimals: 6,
+    maxSpreadBps: 6.5,
+    maxSliceUsd: 2_000,
+    tier: 'leader',
   },
   {
     symbol: 'LTC-USD',
@@ -105,8 +105,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.08,
     qtyDecimals: 6,
     maxSpreadBps: 8.0,
-    tier: 'beta',
-    weightCap: 0.18,
+    maxSliceUsd: 1_200,
+    tier: 'leader',
   },
   {
     symbol: 'TAO-USD',
@@ -119,8 +119,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.025,
     qtyDecimals: 6,
     maxSpreadBps: 8.5,
-    tier: 'beta',
-    weightCap: 0.16,
+    maxSliceUsd: 800,
+    tier: 'leader',
   },
   {
     symbol: 'LINK-USD',
@@ -133,8 +133,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 0.35,
     qtyDecimals: 6,
     maxSpreadBps: 7.5,
-    tier: 'beta',
-    weightCap: 0.18,
+    maxSliceUsd: 1_200,
+    tier: 'leader',
   },
   {
     symbol: 'SUI-USD',
@@ -147,36 +147,8 @@ export const UNIVERSE: readonly SymbolSpec[] = [
     minQty: 5,
     qtyDecimals: 6,
     maxSpreadBps: 8.0,
-    tier: 'beta',
-    weightCap: 0.16,
-  },
-  {
-    symbol: 'ADA-USD',
-    krakenWsSymbol: 'ADA/USD',
-    krakenRestPair: 'ADAUSD',
-    binanceSymbol: 'ADAUSDT',
-    binanceFuturesSymbol: 'ADAUSDT',
-    priceTick: 0.000001,
-    priceDecimals: 6,
-    minQty: 20,
-    qtyDecimals: 4,
-    maxSpreadBps: 6.5,
-    tier: 'beta',
-    weightCap: 0.16,
-  },
-  {
-    symbol: 'NEAR-USD',
-    krakenWsSymbol: 'NEAR/USD',
-    krakenRestPair: 'NEARUSD',
-    binanceSymbol: 'NEARUSDT',
-    binanceFuturesSymbol: 'NEARUSDT',
-    priceTick: 0.0001,
-    priceDecimals: 4,
-    minQty: 1,
-    qtyDecimals: 6,
-    maxSpreadBps: 8.0,
-    tier: 'beta',
-    weightCap: 0.14,
+    maxSliceUsd: 1_500,
+    tier: 'leader',
   },
 ];
 
@@ -186,107 +158,83 @@ export const UNIVERSE_BY_SYMBOL = new Map<string, SymbolSpec>(
 
 export interface StrategyParams {
   evalIntervalMs: number;
-  accountSyncMs: number;
-  maxConcurrentPositions: number;
-  maxGrossExposureNormal: number;
-  maxGrossExposureDefensive: number;
-  targetVolRiskPerPos: number; // inverse-ATR vol target per position
-  minOrderNotionalUsd: number;
-  maxSingleOrderNotionalUsd: number;
-  feeOneWayBps: number;
-  // Macro & breadth filters (calibrated on 20-day OOS Dec 2026 dataset)
-  btcCrash12hFloor: number;
-  btcCrash4hFloor: number;
-  minBreadth4h: number;
-  minBreadth12h: number;
-  // Medium-horizon momentum leader thresholds
-  mom12hMin: number;
-  mom4hMin: number;
-  mom24hMax: number;
-  rs4hMin: number;
-  max15mChase: number;
-  minOfi15mTrend: number;
-  minLiveOfi60s: number;
-  // Core oversold dip bounce thresholds (BTC/ETH/SOL)
-  dip4hThreshold: number;
-  dip1hThreshold: number;
-  dipBtc12hFloor: number;
-  // Exit & profit-locking parameters
-  partialTpTrigger: number;
-  breakevenArmTrigger: number;
-  breakevenLockReturn: number;
-  trailArmTrigger: number;
-  minTrailPct: number;
-  stopAtrMult: number;
-  tpAtrMult: number;
-  trailAtrMult: number;
-  // Split MPPM(gamma=10) risk shaping
+  // High-utilization campaign deployment (beats passive low-exposure bots)
+  fullGrossTarget: number;       // 0.94 (94% deployed in normal regime)
+  dumpLeg1GrossTarget: number;   // 0.56 (Leg 1 if acute dump at open)
+  eliteLeaderShare: number;      // 0.18 (optional tilt into strongest breakout leader)
+  coreWeights: {
+    btc: number;
+    eth: number;
+    sol: number;
+  };
+  // Prompt anti-waterfall entry timing (NEVER sits idle for hours!)
+  entryMaxWaitMinutes: number;   // deploy promptly within <= 35 min unless active waterfall
+  acuteDump4hThreshold: number;  // -1.8%
+  acuteDump1hThreshold: number;  // -0.5%
+  redFlush1mThreshold: number;   // -0.25%
+  leg2DipTrigger: number;        // -1.1% from leg 1 BTC price + bounce
+  leg2BreakoutTrigger: number;   // +0.4% from leg 1 BTC price + positive OFI
+  // Elite momentum leader eligibility
+  leaderMin4hRet: number;        // +1.5%
+  leaderMin12hRet: number;       // +1.0%
+  leaderMax12hRet: number;       // +8.5% (avoid exhausted spikes)
+  leaderMinRs4h: number;         // +1.0% over BTC
+  leaderMinOfi60s: number;       // +0.04
+  // Instant Floor-Lock & Uncapped Runner (beats #1's +0.70% hard cap!)
+  profitArmReturn: number;       // +0.75% net split gain arms floor immediately
+  profitFloorReturn: number;     // +0.64% guaranteed floor once armed
+  trailLowWidth: number;         // 0.19% trail below peak between +0.75% and +1.45%
+  trailHighPeakThreshold: number;// +1.45% widens trail slightly to let runners fly
+  trailHighWidth: number;        // 0.34% trail above +1.45%
+  hardCapReturn: number;         // +5.50% extreme windfall bank
+  catastropheStopReturn: number; // -2.60% hard split catastrophe floor
+  // Real-time Binance dump front-runner when already in profit
+  dumpFrontRunMinRet: number;    // +0.72%
+  dumpFrontRunOfi60s: number;    // -0.52
+  dumpFrontRunLeadBps: number;   // -5.0
+  // Split boundary protection
   splitFlattenMinutesBeforeEnd: number;
   splitNoNewEntryMinutesBeforeEnd: number;
-  splitProfitLockStart: number;
-  splitProfitGivebackCap: number;
-  splitSoftDrawdownBrake: number;
-  splitHardDrawdownBrake: number;
-  // Cooldowns & execution lifecycle
-  entryCooldownMs: number;
-  stopLossCooldownMs: number;
-  minHoldTimeMs: number;
-  maxHoldMomMs: number;
-  maxHoldDipMs: number;
+  // Smart Kraken-depth-safe slicing
+  sliceSpacingMs: number;
+  minResidualUsd: number;
   limitTimeoutMs: number;
-  maxLimitReprices: number;
-  // Compliance pacing
-  activityMicroNotionalUsd: number;
-  targetTotalWindowFills: number;
+  targetMinWindowFills: number;
 }
 
 export const DEFAULT_PARAMS: StrategyParams = {
-  evalIntervalMs: 10_000,
-  accountSyncMs: 15_000,
-  maxConcurrentPositions: 3,
-  maxGrossExposureNormal: 0.60,
-  maxGrossExposureDefensive: 0.28,
-  targetVolRiskPerPos: 0.0028,
-  minOrderNotionalUsd: 2_200,
-  maxSingleOrderNotionalUsd: 26_000,
-  feeOneWayBps: 10.0,
-  btcCrash12hFloor: -0.020,
-  btcCrash4hFloor: -0.013,
-  minBreadth4h: 0.50,
-  minBreadth12h: 0.45,
-  mom12hMin: 0.018,
-  mom4hMin: 0.010,
-  mom24hMax: 0.068,
-  rs4hMin: 0.003,
-  max15mChase: 0.0085,
-  minOfi15mTrend: 0.02,
-  minLiveOfi60s: -0.05,
-  dip4hThreshold: -0.019,
-  dip1hThreshold: -0.015,
-  dipBtc12hFloor: -0.034,
-  partialTpTrigger: 0.0110,
-  breakevenArmTrigger: 0.0085,
-  breakevenLockReturn: 0.0022,
-  trailArmTrigger: 0.0100,
-  minTrailPct: 0.0070,
-  stopAtrMult: 2.3,
-  tpAtrMult: 5.5,
-  trailAtrMult: 2.0,
-  splitFlattenMinutesBeforeEnd: 22,
-  splitNoNewEntryMinutesBeforeEnd: 45,
-  splitProfitLockStart: 0.0115,
-  splitProfitGivebackCap: 0.0040,
-  splitSoftDrawdownBrake: -0.0042,
-  splitHardDrawdownBrake: -0.0092,
-  entryCooldownMs: 35 * 60_000,
-  stopLossCooldownMs: 95 * 60_000,
-  minHoldTimeMs: 8 * 60_000,
-  maxHoldMomMs: 8 * 60 * 60_000,
-  maxHoldDipMs: 4.5 * 60 * 60_000,
-  limitTimeoutMs: 35_000,
-  maxLimitReprices: 2,
-  activityMicroNotionalUsd: 450,
-  targetTotalWindowFills: 14,
+  evalIntervalMs: 5_000,
+  fullGrossTarget: 0.94,
+  dumpLeg1GrossTarget: 0.56,
+  eliteLeaderShare: 0.18,
+  coreWeights: { btc: 0.44, eth: 0.32, sol: 0.24 },
+  entryMaxWaitMinutes: 35,
+  acuteDump4hThreshold: -0.018,
+  acuteDump1hThreshold: -0.005,
+  redFlush1mThreshold: -0.0025,
+  leg2DipTrigger: -0.011,
+  leg2BreakoutTrigger: 0.004,
+  leaderMin4hRet: 0.015,
+  leaderMin12hRet: 0.010,
+  leaderMax12hRet: 0.085,
+  leaderMinRs4h: 0.010,
+  leaderMinOfi60s: 0.04,
+  profitArmReturn: 0.0075,
+  profitFloorReturn: 0.0064,
+  trailLowWidth: 0.0019,
+  trailHighPeakThreshold: 0.0145,
+  trailHighWidth: 0.0034,
+  hardCapReturn: 0.055,
+  catastropheStopReturn: -0.026,
+  dumpFrontRunMinRet: 0.0072,
+  dumpFrontRunOfi60s: -0.52,
+  dumpFrontRunLeadBps: -5.0,
+  splitFlattenMinutesBeforeEnd: 18,
+  splitNoNewEntryMinutesBeforeEnd: 75,
+  sliceSpacingMs: 1_400,
+  minResidualUsd: 250,
+  limitTimeoutMs: 12_000,
+  targetMinWindowFills: 14,
 };
 
 export function formatPrice(price: number, spec: SymbolSpec): string {

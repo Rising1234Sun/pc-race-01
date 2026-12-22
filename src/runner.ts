@@ -10,13 +10,13 @@ import {
 import { ExecutionEngine } from './execution.ts';
 import { MarketFeed } from './market-feed.ts';
 import { PredictedClient } from './predicted-client.ts';
+import { computeAnnualizedMppm, syncSplitRiskState } from './risk-mppm.ts';
 import {
-  computeAnnualizedMppm,
-  computePositionNotional,
-  needsActivityComplianceFill,
-  updateSplitRiskContext,
-} from './risk-mppm.ts';
-import { computeMacroRegime, evaluateEntrySignals, evaluatePositionExit } from './signals.ts';
+  buildCampaignAllocations,
+  evaluateCampaignEntry,
+  evaluateLeg2Deployment,
+  evaluatePortfolioExit,
+} from './signals.ts';
 import { StateStore } from './state-store.ts';
 import type { PredictedPosition, RuntimeState } from './types.ts';
 
@@ -61,15 +61,14 @@ export async function runLiveBot(): Promise<void> {
   const exec = new ExecutionEngine(client, params, dryRun, log);
 
   log.info(
-    `Starting Meridian Digital engine | commit8=${commit8} | dryRun=${dryRun} | universe=${UNIVERSE_BY_SYMBOL.size} symbols | state=${statePath}`,
+    `Starting Meridian Digital engine | commit8=${commit8} | dryRun=${dryRun} | universe=${UNIVERSE_BY_SYMBOL.size} symbols | fullGross=${(params.fullGrossTarget * 100).toFixed(0)}% | arm=+${(params.profitArmReturn * 100).toFixed(2)}% | floor=+${(params.profitFloorReturn * 100).toFixed(2)}%`,
   );
   log.info('Warming up historical 5m & 15m candles across universe...');
   await feed.warmup();
   feed.start();
 
-  // Wait briefly for WebSocket snapshots to populate Kraken L2 + Binance Futures
   await new Promise((r) => setTimeout(r, 3_500));
-  log.info('WebSocket streams active. Entering live evaluation loop.');
+  log.info('3-WebSocket microstructure streams active. Entering live control loop.');
 
   let stopping = false;
   const shutdown = (sig: string) => {
@@ -79,7 +78,7 @@ export async function runLiveBot(): Promise<void> {
     try {
       store.save(state);
     } catch (err) {
-      log.error(`Failed saving state on exit: ${err instanceof Error ? err.message : String(err)}`);
+      log.error(`Failed saving state: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
@@ -94,7 +93,7 @@ export async function runLiveBot(): Promise<void> {
   while (!stopping) {
     const nowMs = Date.now();
     if (!dryRun && nowMs >= RACE_END_MS + 60_000) {
-      log.info('Race window ended cleanly (past 2026-12-23T12:00:00Z). Exiting daemon.');
+      log.info('Race window ended cleanly (past 2026-12-23T12:00:00Z). Exiting.');
       break;
     }
 
@@ -102,7 +101,7 @@ export async function runLiveBot(): Promise<void> {
       const snapshots = feed.getAllSnapshots(nowMs);
       let equity = 100_000;
       let cash = 100_000;
-      let livePositions: PredictedPosition[] = [];
+      const livePosMap = new Map<string, PredictedPosition>();
 
       if (!dryRun) {
         const [account, positions, openOrders] = await Promise.all([
@@ -112,12 +111,13 @@ export async function runLiveBot(): Promise<void> {
         ]);
         equity = Number(account.equity);
         cash = Number(account.cash);
-        livePositions = positions;
+        for (const p of positions) {
+          if (p.asset_class === 'crypto' && Number(p.qty) > 0) {
+            livePosMap.set(p.symbol, p);
+          }
+        }
+        await exec.reconcileOpenOrders(state, openOrders, nowMs);
 
-        // Reconcile pending orders & cancel stale resting limits
-        await exec.reconcileOpenOrders(state, openOrders, snapshots, nowMs);
-
-        // Refresh official window telemetry every 90s (if handle configured)
         if (handle && nowMs - lastWindowPollMs >= 90_000) {
           lastWindowPollMs = nowMs;
           try {
@@ -126,137 +126,101 @@ export async function runLiveBot(): Promise<void> {
             ordersAccepted = win.gates.orders_accepted;
             taggedOrders = win.gates.tagged_orders;
           } catch (err) {
-            log.warn(`Window snapshot poll warning: ${err instanceof Error ? err.message : String(err)}`);
+            log.warn(`Window poll warning: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
       }
 
-      const livePosMap = exec.reconcilePositions(state, livePositions, snapshots, nowMs);
-      const splitCtx = updateSplitRiskContext(state, equity, nowMs, params);
-      const macro = computeMacroRegime(snapshots, (sym) => feed.getCandles15m(sym), params);
+      const risk = syncSplitRiskState(state, equity, nowMs, params);
+      const tr = risk.tracker;
 
-      // 1. Evaluate exits on all live positions
-      for (const [symbol, pos] of livePosMap.entries()) {
-        const snap = snapshots.get(symbol);
-        const meta = state.positions[symbol];
-        if (!snap || !meta || snap.stale) continue;
-
-        const exitDec = evaluatePositionExit(
-          meta,
-          snap,
-          nowMs,
-          splitCtx.remainingMs,
-          splitCtx.ratchetTriggered,
-          meta.trimmed,
+      // State Machine for the current 12-hour split:
+      if (tr.phase === 'awaiting_entry') {
+        const entry = evaluateCampaignEntry(snapshots, risk.elapsedMs, risk.remainingMs, params);
+        if (entry.shouldEnter) {
+          const weights: Record<string, number> = {};
+          for (const a of entry.allocations) weights[a.symbol] = a.weight;
+          tr.targetWeights = weights;
+          tr.phase = entry.isStagedDump ? 'leg1_active' : 'full_active';
+          tr.leg1BtcPrice = snapshots.get('BTC-USD')?.krakenMid ?? 0;
+          tr.leg1EnteredAtMs = nowMs;
+          log.info(`CAMPAIGN START (${tr.splitDay}) phase=${tr.phase} | ${entry.reason} | alloc=${JSON.stringify(weights)}`);
+          await exec.stepTowardTargetWeights(state, tr.targetWeights, equity, cash, livePosMap, snapshots, nowMs);
+        } else if (runOnce) {
+          log.info(`AWAITING ENTRY (${tr.splitDay}): ${entry.reason}`);
+        }
+      } else if (tr.phase === 'leg1_active' || tr.phase === 'full_active') {
+        // First check portfolio exit triggers (Instant Floor-Lock + Uncapped Runner / Dump Front-Runner / Catastrophe / Split End)
+        const exitEval = evaluatePortfolioExit(
+          tr,
+          risk.splitReturn,
+          risk.splitPeakReturn,
+          risk.remainingMs,
+          snapshots,
+          risk.effectiveArmReturn,
+          risk.effectiveFloorReturn,
           params,
         );
-        if (exitDec.action === 'full_exit') {
-          await exec.submitSellExit(state, pos, snap, 1.0, exitDec.urgent, exitDec.reason, nowMs);
-        } else if (exitDec.action === 'partial_trim') {
-          await exec.submitSellExit(state, pos, snap, exitDec.trimFraction, false, exitDec.reason, nowMs);
-        }
-      }
-
-      // 2. Evaluate new alpha entries
-      const activePosCount = livePosMap.size + Object.values(state.pendingOrders).filter((o) => o.side === 'buy').length;
-      const currentGrossNotional = [...livePosMap.values()].reduce((acc, p) => {
-        const px = snapshots.get(p.symbol)?.krakenMid ?? Number(p.mark_price ?? 0);
-        return acc + Number(p.qty) * px;
-      }, 0);
-
-      if (!splitCtx.newEntriesBlocked && activePosCount < params.maxConcurrentPositions) {
-        const candidates = evaluateEntrySignals(snapshots, (sym) => feed.getCandles15m(sym), macro, params);
-        let slotsLeft = params.maxConcurrentPositions - activePosCount;
-        let runningGross = currentGrossNotional;
-        let runningCash = cash;
-
-        for (const sig of candidates) {
-          if (slotsLeft <= 0) break;
-          if (livePosMap.has(sig.symbol)) continue;
-          if ((state.cooldowns[sig.symbol] ?? 0) > nowMs) continue;
-
-          const snap = snapshots.get(sig.symbol);
-          if (!snap) continue;
-
-          const notional = computePositionNotional(
-            sig.symbol,
-            equity,
-            runningCash,
-            runningGross,
-            snap,
-            splitCtx,
-            macro.macroMomentumAllowed,
-            params,
-          );
-          if (notional < params.minOrderNotionalUsd) continue;
-
-          const placed = await exec.submitBuyEntry(
-            state,
-            sig.symbol,
-            notional,
-            snap,
-            sig.regime === 'none' ? 'trend' : sig.regime,
-            sig.stopPct,
-            sig.targetPct,
-            sig.trailAtrMult,
-            sig.reason,
-            nowMs,
-          );
-          if (placed) {
-            slotsLeft -= 1;
-            runningGross += notional;
-            runningCash -= notional;
+        if (exitEval.shouldExit) {
+          tr.phase = 'exiting';
+          tr.exitReason = exitEval.reason;
+          log.info(`EXIT TRIGGERED (${tr.splitDay}): ${exitEval.reason}`);
+          const flat = await exec.stepFlattenAll(state, livePosMap, snapshots, exitEval.urgent, exitEval.reason, nowMs);
+          if (flat) {
+            tr.phase = exitEval.lockAsBanked ? 'banked_locked' : 'stopped_locked';
+            tr.closeReturn = risk.splitReturn;
+            log.info(`SPLIT LOCKED (${tr.splitDay}) phase=${tr.phase} finalSplitRet=${(risk.splitReturn * 100).toFixed(2)}%`);
           }
+        } else {
+          // If in leg1_active, check whether to scale up to full_active (94%)
+          if (tr.phase === 'leg1_active') {
+            const leg2 = evaluateLeg2Deployment(tr, snapshots, risk.remainingMs, params);
+            if (leg2.shouldDeployLeg2) {
+              const allocs = buildCampaignAllocations(snapshots, params.fullGrossTarget, params);
+              const weights: Record<string, number> = {};
+              for (const a of allocs) weights[a.symbol] = a.weight;
+              tr.targetWeights = weights;
+              tr.phase = 'full_active';
+              log.info(`LEG 2 DEPLOY (${tr.splitDay}): ${leg2.reason} | alloc=${JSON.stringify(weights)}`);
+            }
+          }
+          // Continue slicing into target weights until fully deployed
+          await exec.stepTowardTargetWeights(state, tr.targetWeights, equity, cash, livePosMap, snapshots, nowMs);
         }
-      }
-
-      // 3. Zero-drag activity compliance fill check (guarantees >= 10 window fills & >= 80% tagged share)
-      const hasOpenActivity = Object.values(state.positions).some((m) => m.regime === 'activity');
-      if (
-        !dryRun &&
-        needsActivityComplianceFill(
-          windowFills,
-          taggedOrders,
-          ordersAccepted,
+      } else if (tr.phase === 'exiting') {
+        const flat = await exec.stepFlattenAll(
+          state,
+          livePosMap,
+          snapshots,
+          true,
+          tr.exitReason ?? 'completing_exit',
           nowMs,
-          splitCtx,
-          hasOpenActivity,
-          params,
-        )
-      ) {
-        const btcSnap = snapshots.get('BTC-USD');
-        if (
-          btcSnap &&
-          !btcSnap.stale &&
-          !livePosMap.has('BTC-USD') &&
-          btcSnap.ofi60s >= -0.10 &&
-          cash >= params.activityMicroNotionalUsd * 2
-        ) {
-          await exec.submitBuyEntry(
-            state,
-            'BTC-USD',
-            params.activityMicroNotionalUsd,
-            btcSnap,
-            'activity',
-            0.004,
-            0.002,
-            1.2,
-            `activity_compliance fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted}`,
-            nowMs,
-          );
+        );
+        if (flat) {
+          tr.phase = risk.splitReturn > 0.002 ? 'banked_locked' : 'stopped_locked';
+          tr.closeReturn = risk.splitReturn;
+          log.info(`SPLIT EXIT COMPLETE (${tr.splitDay}) phase=${tr.phase} splitRet=${(risk.splitReturn * 100).toFixed(2)}%`);
         }
+      } else if (livePosMap.size > 0) {
+        // Safety sweep: if locked in cash but stray residual position exists, flatten cleanly
+        await exec.stepFlattenAll(state, livePosMap, snapshots, true, 'locked_residual_sweep', nowMs);
       }
 
-      // Periodic status heartbeat (every 60s)
-      if (nowMs - lastHeartbeatMs >= 60_000 || runOnce) {
+      // Heartbeat every 30s (or on --once)
+      if (nowMs - lastHeartbeatMs >= 30_000 || runOnce) {
         lastHeartbeatMs = nowMs;
         const splitRets = Object.values(state.splits).map((sp) =>
           sp.openEquity > 0 ? (sp.currentEquity - sp.openEquity) / sp.openEquity : 0,
         );
         const estMppm = computeAnnualizedMppm(splitRets);
         const btcSnap = snapshots.get('BTC-USD');
+        const deployedUsd = [...livePosMap.values()].reduce((acc, p) => {
+          const px = snapshots.get(p.symbol)?.krakenMid ?? Number(p.mark_price ?? 0);
+          return acc + Number(p.qty) * px;
+        }, 0);
+        const deployedPct = equity > 0 ? (deployedUsd / equity) * 100 : 0;
         log.info(
-          `HEARTBEAT split=${splitCtx.splitDay} eq=$${equity.toFixed(2)} cash=$${cash.toFixed(2)} splitRet=${(splitCtx.splitReturn * 100).toFixed(2)}% estMPPM=${estMppm.toFixed(2)} pos=${livePosMap.size} pending=${Object.keys(state.pendingOrders).length} fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted} macroOk=${macro.macroMomentumAllowed} breadth4h=${(macro.breadth4h * 100).toFixed(0)}% btc=${btcSnap?.krakenMid.toFixed(1) ?? 'n/a'} ofi60s=${btcSnap?.ofi60s.toFixed(2) ?? '0'}`,
+          `HEARTBEAT split=${risk.splitDay} phase=${tr.phase} eq=$${equity.toFixed(2)} dep=${deployedPct.toFixed(1)}% sRet=${(risk.splitReturn * 100).toFixed(2)}% peak=${(risk.splitPeakReturn * 100).toFixed(2)}% floor=${tr.lockedFloorReturn !== null ? (tr.lockedFloorReturn * 100).toFixed(2) + '%' : 'unarmed'} estMPPM=${estMppm.toFixed(2)} fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted} btc=${btcSnap?.krakenMid.toFixed(1) ?? 'n/a'} ofi60s=${btcSnap?.ofi60s.toFixed(2) ?? '0'} lead=${btcSnap?.crossVenueLeadBps.toFixed(1) ?? '0'}bp`,
         );
       }
 

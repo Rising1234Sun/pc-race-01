@@ -1,283 +1,273 @@
-import { UNIVERSE_BY_SYMBOL } from './config.ts';
+import { UNIVERSE, UNIVERSE_BY_SYMBOL } from './config.ts';
 import type { StrategyParams } from './config.ts';
-import { computeEma, computeHorizonReturn } from './market-feed.ts';
-import type { Candle, MicrostructureSnapshot, PositionMeta, SignalDecision } from './types.ts';
+import type { MicrostructureSnapshot, SplitTracker, TargetAllocation } from './types.ts';
 
-export interface MacroRegimeState {
-  btcRet4h: number;
-  btcRet12h: number;
-  btcAboveEma12h: boolean;
-  breadth4h: number;
-  breadth12h: number;
-  macroMomentumAllowed: boolean;
-  btcCrashBlocked: boolean;
-}
-
-export interface ExitDecision {
-  action: 'hold' | 'partial_trim' | 'full_exit';
-  urgent: boolean;
-  trimFraction: number;
+export interface EntryEvaluation {
+  shouldEnter: boolean;
+  isStagedDump: boolean;
+  allocations: TargetAllocation[];
   reason: string;
 }
 
-export function computeMacroRegime(
+export interface Leg2Evaluation {
+  shouldDeployLeg2: boolean;
+  reason: string;
+}
+
+export interface PortfolioExitEvaluation {
+  shouldExit: boolean;
+  urgent: boolean;
+  lockAsBanked: boolean;
+  lockAsStopped: boolean;
+  reason: string;
+}
+
+/**
+ * Selects the core BTC/ETH/SOL basket plus an optional 18% elite breakout leader
+ * when a liquid leader clearly outperforms BTC on both 4h and 12h horizons with positive live flow.
+ */
+export function buildCampaignAllocations(
   snapshots: Map<string, MicrostructureSnapshot>,
-  candles15mLookup: (symbol: string) => readonly Candle[],
+  grossTarget: number,
   params: StrategyParams,
-): MacroRegimeState {
+): TargetAllocation[] {
   const btcSnap = snapshots.get('BTC-USD');
-  const btcCandles = candles15mLookup('BTC-USD');
-  const btcPrice = btcSnap?.krakenMid ?? 0;
-  const btcRet4h = computeHorizonReturn(btcCandles, btcPrice, 16);
-  const btcRet12h = computeHorizonReturn(btcCandles, btcPrice, 48);
-  const btcAboveEma12h = btcSnap ? btcSnap.krakenMid >= btcSnap.emaSlow15m * 0.9985 : false;
+  const btcRet4h = btcSnap?.ret4h ?? 0;
 
-  let totalValid = 0;
-  let aboveEma4h = 0;
-  let aboveEma12h = 0;
-  for (const snap of snapshots.values()) {
-    if (snap.stale || snap.krakenMid <= 0) continue;
-    totalValid += 1;
-    if (snap.krakenMid > snap.emaFast15m) aboveEma4h += 1;
-    if (snap.krakenMid > snap.emaSlow15m) aboveEma12h += 1;
-  }
+  let bestLeader: { symbol: string; score: number; reason: string } | null = null;
+  if (params.eliteLeaderShare > 0) {
+    for (const spec of UNIVERSE) {
+      if (spec.tier !== 'leader') continue;
+      const snap = snapshots.get(spec.symbol);
+      if (!snap || snap.stale || snap.krakenMid <= 0) continue;
+      if (snap.krakenSpreadBps > spec.maxSpreadBps) continue;
 
-  const breadth4h = totalValid > 0 ? aboveEma4h / totalValid : 0;
-  const breadth12h = totalValid > 0 ? aboveEma12h / totalValid : 0;
-  const btcCrashBlocked =
-    btcRet12h < params.btcCrash12hFloor || btcRet4h < params.btcCrash4hFloor;
-  const macroMomentumAllowed =
-    !btcCrashBlocked &&
-    btcAboveEma12h &&
-    breadth4h >= params.minBreadth4h &&
-    breadth12h >= params.minBreadth12h;
-
-  return {
-    btcRet4h,
-    btcRet12h,
-    btcAboveEma12h,
-    breadth4h,
-    breadth12h,
-    macroMomentumAllowed,
-    btcCrashBlocked,
-  };
-}
-
-function computeCandleOfi(candles: readonly Candle[], bars: number): number {
-  if (candles.length === 0) return 0;
-  const slice = candles.slice(-bars);
-  let totalVol = 0;
-  let buyVol = 0;
-  for (const c of slice) {
-    totalVol += c.volume;
-    buyVol += c.takerBuyVolume;
-  }
-  return totalVol > 0 ? (2 * buyVol - totalVol) / totalVol : 0;
-}
-
-export function evaluateEntrySignals(
-  snapshots: Map<string, MicrostructureSnapshot>,
-  candles15mLookup: (symbol: string) => readonly Candle[],
-  macro: MacroRegimeState,
-  params: StrategyParams,
-): SignalDecision[] {
-  const decisions: SignalDecision[] = [];
-  const btcCandles = candles15mLookup('BTC-USD');
-  const btcMid = snapshots.get('BTC-USD')?.krakenMid ?? 0;
-  const btcEma48 = computeEma(btcCandles.map((c) => c.close), 48, btcMid);
-  const btcEma96 = computeEma(btcCandles.map((c) => c.close), 96, btcMid);
-
-  for (const [symbol, snap] of snapshots.entries()) {
-    const spec = UNIVERSE_BY_SYMBOL.get(symbol);
-    if (!spec || snap.stale || snap.krakenMid <= 0) continue;
-    if (snap.krakenSpreadBps > spec.maxSpreadBps) continue;
-
-    const c15 = candles15mLookup(symbol);
-    if (c15.length < 60) continue;
-
-    const r15m = snap.ret15m;
-    const r1h = snap.ret1h;
-    const r4h = computeHorizonReturn(c15, snap.krakenMid, 16);
-    const r12h = computeHorizonReturn(c15, snap.krakenMid, 48);
-    const r24h = computeHorizonReturn(c15, snap.krakenMid, 96);
-    const rs4h = r4h - macro.btcRet4h;
-    const rs12h = r12h - macro.btcRet12h;
-    const ofi15m4h = computeCandleOfi(c15, 16);
-    const ofi15m1h = computeCandleOfi(c15, 4);
-    const atr = Math.max(0.004, snap.atrPct15m);
-
-    // Real-time microstructure veto: do not step in front of an active Binance Futures flush
-    const liveFlushVeto =
-      snap.ofi60s < -0.35 ||
-      snap.crossVenueLeadBps < -8.0 ||
-      snap.ret1m < -0.0045;
-    if (liveFlushVeto) continue;
-
-    // Regime 1: Macro-Gated Cross-Sectional Medium-Horizon Momentum Leader
-    if (
-      macro.macroMomentumAllowed &&
-      snap.krakenMid > snap.emaFast15m &&
-      snap.emaFast15m > snap.emaSlow15m &&
-      r12h >= params.mom12hMin &&
-      r4h >= params.mom4hMin &&
-      r24h <= params.mom24hMax &&
-      rs4h >= params.rs4hMin &&
-      rs12h >= 0.0 &&
-      r15m >= -0.011 &&
-      r15m <= params.max15mChase &&
-      ofi15m4h >= params.minOfi15mTrend &&
-      snap.ofi60s >= params.minLiveOfi60s
-    ) {
-      const microBoost =
-        0.015 * Math.max(-0.5, Math.min(1, snap.ofi60s)) +
-        0.008 * Math.max(-0.5, Math.min(1, snap.krakenDepthImbalance)) +
-        0.0008 * Math.max(-4, Math.min(8, snap.crossVenueLeadBps));
-      const score =
-        1.0 * r12h +
-        1.25 * r4h +
-        0.65 * rs12h +
-        0.025 * ofi15m4h -
-        0.55 * Math.max(0, r15m) +
-        microBoost;
-
-      const stopPct = Math.min(0.0185, Math.max(0.0090, params.stopAtrMult * atr));
-      const targetPct = Math.min(0.052, Math.max(0.022, params.tpAtrMult * atr));
-      decisions.push({
-        symbol,
-        regime: 'trend',
-        score,
-        confidence: Math.min(1, Math.max(0.35, score / 0.12)),
-        stopPct,
-        targetPct,
-        trailAtrMult: params.trailAtrMult,
-        reason: `trend r4h=${(r4h * 100).toFixed(2)}% r12h=${(r12h * 100).toFixed(2)}% rs4h=${(rs4h * 100).toFixed(2)}% ofi60s=${snap.ofi60s.toFixed(2)} lead=${snap.crossVenueLeadBps.toFixed(1)}bp`,
-      });
-      continue;
-    }
-
-    // Regime 2: Quality Core Oversold Dip-Bounce (BTC/ETH/SOL only, non-waterfall macro)
-    const isCore = spec.tier === 'core';
-    const btcStructurallyHealthy =
-      macro.btcRet12h >= params.dipBtc12hFloor &&
-      (btcEma96 <= 0 || btcEma48 >= btcEma96 * 0.986);
-
-    if (isCore && btcStructurallyHealthy) {
-      const deep4hDip = r4h <= params.dip4hThreshold && r15m > 0.0008 && ofi15m1h >= 0.03;
-      const sharp1hFlushBounce = r1h <= params.dip1hThreshold && snap.ret1m > 0.0004 && snap.ofi60s >= 0.12;
-
-      if ((deep4hDip || sharp1hFlushBounce) && snap.ofi60s >= 0.05 && snap.crossVenueLeadBps >= -3.0) {
-        const score = 0.045 + Math.abs(Math.min(r1h, r4h * 0.55)) + 0.02 * snap.ofi60s;
-        const stopPct = Math.min(0.015, Math.max(0.0080, 2.0 * atr));
-        const targetPct = Math.min(0.025, Math.max(0.0120, 3.1 * atr));
-        decisions.push({
-          symbol,
-          regime: 'snapback',
-          score,
-          confidence: Math.min(1, Math.max(0.35, score / 0.09)),
-          stopPct,
-          targetPct,
-          trailAtrMult: 1.6,
-          reason: `snapback r1h=${(r1h * 100).toFixed(2)}% r4h=${(r4h * 100).toFixed(2)}% ofi60s=${snap.ofi60s.toFixed(2)} lead=${snap.crossVenueLeadBps.toFixed(1)}bp`,
-        });
+      const rs4h = snap.ret4h - btcRet4h;
+      if (
+        snap.ret4h >= params.leaderMin4hRet &&
+        snap.ret12h >= params.leaderMin12hRet &&
+        snap.ret12h <= params.leaderMax12hRet &&
+        rs4h >= params.leaderMinRs4h &&
+        snap.ofi60s >= params.leaderMinOfi60s &&
+        snap.crossVenueLeadBps >= -4.0
+      ) {
+        const score = 1.2 * snap.ret4h + 0.8 * snap.ret12h + 0.025 * snap.ofi60s;
+        if (!bestLeader || score > bestLeader.score) {
+          bestLeader = {
+            symbol: spec.symbol,
+            score,
+            reason: `elite_leader r4h=${(snap.ret4h * 100).toFixed(2)}% r12h=${(snap.ret12h * 100).toFixed(2)}% rs=${(rs4h * 100).toFixed(2)}% ofi=${snap.ofi60s.toFixed(2)}`,
+          };
+        }
       }
     }
   }
 
-  decisions.sort((a, b) => b.score - a.score);
-  return decisions;
+  const coreShare = bestLeader ? grossTarget * (1 - params.eliteLeaderShare) : grossTarget;
+  const out: TargetAllocation[] = [
+    { symbol: 'BTC-USD', weight: coreShare * params.coreWeights.btc, reason: 'core_btc' },
+    { symbol: 'ETH-USD', weight: coreShare * params.coreWeights.eth, reason: 'core_eth' },
+    { symbol: 'SOL-USD', weight: coreShare * params.coreWeights.sol, reason: 'core_sol' },
+  ];
+  if (bestLeader) {
+    out.push({
+      symbol: bestLeader.symbol,
+      weight: grossTarget * params.eliteLeaderShare,
+      reason: bestLeader.reason,
+    });
+  }
+  return out.filter((a) => {
+    const snap = snapshots.get(a.symbol);
+    return Boolean(snap && !snap.stale && snap.krakenMid > 0 && UNIVERSE_BY_SYMBOL.has(a.symbol));
+  });
 }
 
-export function evaluatePositionExit(
-  meta: PositionMeta,
-  snap: MicrostructureSnapshot,
-  nowMs: number,
+/**
+ * Evaluates prompt anti-waterfall campaign entry so the bot NEVER sits idle for hours
+ * while still stepping aside during active red liquidation flushes.
+ */
+export function evaluateCampaignEntry(
+  snapshots: Map<string, MicrostructureSnapshot>,
+  splitElapsedMs: number,
   splitRemainingMs: number,
-  splitRatchetTriggered: boolean,
-  alreadyTrimmed: boolean,
   params: StrategyParams,
-): ExitDecision {
-  const px = snap.krakenBid; // conservative mark-to-bid for exit triggers
-  const ret = (px - meta.entryPrice) / meta.entryPrice;
-  const peak = Math.max(meta.peakPrice, snap.krakenMid);
-  const ddFromPeak = (px - peak) / peak;
-  const heldMs = nowMs - meta.openedAtMs;
-  const atr = Math.max(0.004, snap.atrPct15m);
+): EntryEvaluation {
+  const btc = snapshots.get('BTC-USD');
+  if (!btc || btc.stale || btc.krakenMid <= 0) {
+    return { shouldEnter: false, isStagedDump: false, allocations: [], reason: 'btc_feed_unready' };
+  }
+  if (splitRemainingMs <= params.splitNoNewEntryMinutesBeforeEnd * 60_000) {
+    return { shouldEnter: false, isStagedDump: false, allocations: [], reason: 'near_split_end' };
+  }
 
-  // 1. Mandatory pre-split-boundary flatten so both 12h splits lock clean positive closes
+  const redFlush =
+    btc.ret1m < params.redFlush1mThreshold ||
+    (btc.ret1h < -0.010 && btc.ret5m < -0.001) ||
+    btc.ofi60s < -0.45 ||
+    btc.crossVenueLeadBps < -7.0;
+
+  if (redFlush) {
+    return {
+      shouldEnter: false,
+      isStagedDump: false,
+      allocations: [],
+      reason: `wait_flush_end ret1m=${(btc.ret1m * 100).toFixed(2)}% ofi60s=${btc.ofi60s.toFixed(2)}`,
+    };
+  }
+
+  const elapsedMin = splitElapsedMs / 60_000;
+  const flowPositive = btc.ofi60s >= 0.02 || btc.ret1m > 0.0001;
+  const maxWaitElapsed = elapsedMin >= params.entryMaxWaitMinutes;
+
+  if (!flowPositive && !maxWaitElapsed) {
+    return {
+      shouldEnter: false,
+      isStagedDump: false,
+      allocations: [],
+      reason: `await_micro_turn el=${elapsedMin.toFixed(1)}m ofi60s=${btc.ofi60s.toFixed(2)}`,
+    };
+  }
+
+  const isStagedDump =
+    btc.ret4h <= params.acuteDump4hThreshold && btc.ret1h <= params.acuteDump1hThreshold;
+  const gross = isStagedDump ? params.dumpLeg1GrossTarget : params.fullGrossTarget;
+  const allocations = buildCampaignAllocations(snapshots, gross, params);
+
+  return {
+    shouldEnter: allocations.length > 0,
+    isStagedDump,
+    allocations,
+    reason: isStagedDump
+      ? `staged_dump_leg1 gross=${(gross * 100).toFixed(0)}% btc_r4h=${(btc.ret4h * 100).toFixed(2)}%`
+      : `full_deploy gross=${(gross * 100).toFixed(0)}% ofi60s=${btc.ofi60s.toFixed(2)} lead=${btc.crossVenueLeadBps.toFixed(1)}bp`,
+  };
+}
+
+/**
+ * Evaluates Leg 2 deployment after a staged-dump Leg 1 entry (either on deeper flush bounce or breakout confirm).
+ */
+export function evaluateLeg2Deployment(
+  tracker: SplitTracker,
+  snapshots: Map<string, MicrostructureSnapshot>,
+  splitRemainingMs: number,
+  params: StrategyParams,
+): Leg2Evaluation {
+  const btc = snapshots.get('BTC-USD');
+  if (!btc || btc.stale || tracker.leg1BtcPrice <= 0) {
+    return { shouldDeployLeg2: false, reason: 'unready' };
+  }
+  if (splitRemainingMs <= params.splitNoNewEntryMinutesBeforeEnd * 60_000) {
+    return { shouldDeployLeg2: false, reason: 'near_split_end' };
+  }
+  const changeFromLeg1 = (btc.krakenMid - tracker.leg1BtcPrice) / tracker.leg1BtcPrice;
+  if (changeFromLeg1 <= params.leg2DipTrigger && btc.ret1m > 0.0002 && btc.ofi60s >= 0.0) {
+    return {
+      shouldDeployLeg2: true,
+      reason: `leg2_dip_bounce chg=${(changeFromLeg1 * 100).toFixed(2)}% ofi=${btc.ofi60s.toFixed(2)}`,
+    };
+  }
+  if (changeFromLeg1 >= params.leg2BreakoutTrigger && btc.ofi60s >= 0.05) {
+    return {
+      shouldDeployLeg2: true,
+      reason: `leg2_breakout_confirm chg=${(changeFromLeg1 * 100).toFixed(2)}% ofi=${btc.ofi60s.toFixed(2)}`,
+    };
+  }
+  return { shouldDeployLeg2: false, reason: 'holding_leg1' };
+}
+
+/**
+ * Evaluates portfolio-level Instant Floor-Lock, Uncapped Runner trailing stop,
+ * real-time Binance dump front-running, catastrophe floor, and split-end flatten.
+ */
+export function evaluatePortfolioExit(
+  tracker: SplitTracker,
+  splitReturn: number,
+  splitPeakReturn: number,
+  splitRemainingMs: number,
+  snapshots: Map<string, MicrostructureSnapshot>,
+  effectiveArmReturn: number,
+  effectiveFloorReturn: number,
+  params: StrategyParams,
+): PortfolioExitEvaluation {
+  // 1. Mandatory clean split-end flatten
   if (splitRemainingMs <= params.splitFlattenMinutesBeforeEnd * 60_000) {
-    return { action: 'full_exit', urgent: splitRemainingMs <= 10 * 60_000, trimFraction: 1, reason: 'split_boundary_flatten' };
+    return {
+      shouldExit: true,
+      urgent: splitRemainingMs <= 8 * 60_000,
+      lockAsBanked: splitReturn > 0,
+      lockAsStopped: splitReturn <= 0,
+      reason: `split_end_flatten ret=${(splitReturn * 100).toFixed(2)}%`,
+    };
   }
 
-  // 2. Activity micro-position quick exit once held >= 3 min or small favorable move
-  if (meta.regime === 'activity') {
-    if (heldMs >= 3 * 60_000 || ret >= 0.0015 || ret <= -0.0030) {
-      return { action: 'full_exit', urgent: false, trimFraction: 1, reason: 'activity_cycle_complete' };
+  // 2. Extreme windfall bank
+  if (splitReturn >= params.hardCapReturn) {
+    return {
+      shouldExit: true,
+      urgent: true,
+      lockAsBanked: true,
+      lockAsStopped: false,
+      reason: `windfall_bank ret=${(splitReturn * 100).toFixed(2)}%`,
+    };
+  }
+
+  // 3. Instant Floor-Lock & Uncapped Dynamic Runner
+  if (tracker.profitFloorArmed || splitPeakReturn >= effectiveArmReturn) {
+    const trailWidth =
+      splitPeakReturn >= params.trailHighPeakThreshold
+        ? params.trailHighWidth
+        : params.trailLowWidth;
+    const dynamicFloor = Math.max(
+      effectiveFloorReturn,
+      tracker.lockedFloorReturn ?? effectiveFloorReturn,
+      splitPeakReturn - trailWidth,
+    );
+
+    if (splitReturn <= dynamicFloor) {
+      return {
+        shouldExit: true,
+        urgent: true,
+        lockAsBanked: true,
+        lockAsStopped: false,
+        reason: `floor_runner_bank ret=${(splitReturn * 100).toFixed(2)}% peak=${(splitPeakReturn * 100).toFixed(2)}% floor=${(dynamicFloor * 100).toFixed(2)}%`,
+      };
     }
-    return { action: 'hold', urgent: false, trimFraction: 0, reason: 'activity_hold' };
+
+    // Real-time Binance Futures sudden dump front-runner while solidly in profit
+    const btc = snapshots.get('BTC-USD');
+    if (
+      btc &&
+      !btc.stale &&
+      splitReturn >= params.dumpFrontRunMinRet &&
+      btc.ofi60s <= params.dumpFrontRunOfi60s &&
+      btc.crossVenueLeadBps <= params.dumpFrontRunLeadBps
+    ) {
+      return {
+        shouldExit: true,
+        urgent: true,
+        lockAsBanked: true,
+        lockAsStopped: false,
+        reason: `cross_venue_dump_bank ret=${(splitReturn * 100).toFixed(2)}% ofi=${btc.ofi60s.toFixed(2)} lead=${btc.crossVenueLeadBps.toFixed(1)}bp`,
+      };
+    }
   }
 
-  // 3. Split-level profit ratchet triggered
-  if (splitRatchetTriggered) {
-    return { action: 'full_exit', urgent: true, trimFraction: 1, reason: 'split_profit_ratchet' };
-  }
-
-  // 4. Hard stop or breakeven-protected stop
-  const stopTriggerReturn = meta.breakevenArmed ? params.breakevenLockReturn : -meta.stopPct;
-  if (ret <= stopTriggerReturn) {
+  // 4. Hard catastrophe stop protecting MPPM(gamma=10) from left-tail crash
+  if (splitReturn <= params.catastropheStopReturn) {
     return {
-      action: 'full_exit',
+      shouldExit: true,
       urgent: true,
-      trimFraction: 1,
-      reason: meta.breakevenArmed ? `breakeven_stop ret=${(ret * 100).toFixed(2)}%` : `hard_stop ret=${(ret * 100).toFixed(2)}%`,
+      lockAsBanked: false,
+      lockAsStopped: true,
+      reason: `catastrophe_stop ret=${(splitReturn * 100).toFixed(2)}%`,
     };
   }
 
-  // 5. Partial scale-out at +1.10% to bank realized PnL and arm breakeven lock
-  if (!alreadyTrimmed && ret >= params.partialTpTrigger && heldMs >= params.minHoldTimeMs) {
-    return {
-      action: 'partial_trim',
-      urgent: false,
-      trimFraction: 0.5,
-      reason: `partial_tp ret=${(ret * 100).toFixed(2)}%`,
-    };
-  }
-
-  // 6. Full take-profit target
-  if (ret >= meta.targetPct) {
-    return { action: 'full_exit', urgent: false, trimFraction: 1, reason: `take_profit ret=${(ret * 100).toFixed(2)}%` };
-  }
-
-  // 7. Real-time cross-venue sudden flush protection when already in solid profit
-  if (
-    ret >= 0.0055 &&
-    snap.ret1m <= -0.0035 &&
-    snap.ofi60s <= -0.52 &&
-    snap.crossVenueLeadBps <= -6.0
-  ) {
-    return {
-      action: 'full_exit',
-      urgent: true,
-      trimFraction: 1,
-      reason: `cross_venue_flush_protect ret=${(ret * 100).toFixed(2)}% ofi60s=${snap.ofi60s.toFixed(2)}`,
-    };
-  }
-
-  // 8. Chandelier ATR trailing stop once profit >= trailArmTrigger
-  const trailWidth = Math.max(params.minTrailPct, meta.trailAtrMult * atr);
-  if (ret >= params.trailArmTrigger && ddFromPeak <= -trailWidth) {
-    return {
-      action: 'full_exit',
-      urgent: true,
-      trimFraction: 1,
-      reason: `chandelier_trail ret=${(ret * 100).toFixed(2)}% ddPk=${(ddFromPeak * 100).toFixed(2)}%`,
-    };
-  }
-
-  // 9. Max hold timeout
-  const maxHoldMs = meta.regime === 'snapback' ? params.maxHoldDipMs : params.maxHoldMomMs;
-  if (heldMs >= maxHoldMs) {
-    return { action: 'full_exit', urgent: false, trimFraction: 1, reason: `max_hold_exit ret=${(ret * 100).toFixed(2)}%` };
-  }
-
-  return { action: 'hold', urgent: false, trimFraction: 0, reason: 'hold' };
+  return {
+    shouldExit: false,
+    urgent: false,
+    lockAsBanked: false,
+    lockAsStopped: false,
+    reason: 'hold',
+  };
 }

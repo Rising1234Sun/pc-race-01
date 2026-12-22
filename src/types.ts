@@ -9,8 +9,8 @@ export interface SymbolSpec {
   readonly minQty: number;
   readonly qtyDecimals: number;
   readonly maxSpreadBps: number;
-  readonly tier: 'core' | 'beta' | 'defensive';
-  readonly weightCap: number;
+  readonly maxSliceUsd: number;
+  readonly tier: 'core' | 'leader';
 }
 
 export interface BookLevel {
@@ -32,7 +32,7 @@ export interface TradeTick {
   tsMs: number;
   price: number;
   notionalUsd: number;
-  isBuyerMaker: boolean; // false => aggressive buy, true => aggressive sell
+  isBuyerMaker: boolean;
 }
 
 export interface Candle {
@@ -54,19 +54,20 @@ export interface MicrostructureSnapshot {
   krakenSpreadBps: number;
   krakenBidNotional: number;
   krakenAskNotional: number;
-  krakenDepthImbalance: number; // [-1, 1] across top 5 levels
+  krakenDepthImbalance: number;
   binanceMid: number | null;
-  binanceBidImbalance: number; // [-1, 1]
-  crossVenueLeadBps: number; // relative to BTC/ETH median USDT-USD basis
-  ofi15s: number; // [-1, 1] signed aggressive flow
-  ofi60s: number; // [-1, 1]
-  ofi300s: number; // [-1, 1]
+  binanceBidImbalance: number;
+  crossVenueLeadBps: number;
+  ofi15s: number;
+  ofi60s: number;
+  ofi300s: number;
   recentFlowUsd60s: number;
   ret1m: number;
   ret5m: number;
   ret15m: number;
   ret1h: number;
   ret4h: number;
+  ret12h: number;
   emaFast5m: number;
   emaMid5m: number;
   emaSlow5m: number;
@@ -74,24 +75,17 @@ export interface MicrostructureSnapshot {
   emaSlow15m: number;
   atrPct5m: number;
   atrPct15m: number;
-  efficiencyRatio15m: number; // [0, 1]
+  efficiencyRatio15m: number;
   vwap4h: number;
   vwapZScore: number;
   rsi14_5m: number;
-  relStrengthVsBtc1h: number;
+  relStrengthVsBtc4h: number;
   stale: boolean;
 }
 
-export type EntryRegime = 'trend' | 'snapback' | 'defensive' | 'activity';
-
-export interface SignalDecision {
+export interface TargetAllocation {
   symbol: string;
-  regime: EntryRegime | 'none';
-  score: number;
-  confidence: number; // [0, 1]
-  stopPct: number;
-  targetPct: number;
-  trailAtrMult: number;
+  weight: number;
   reason: string;
 }
 
@@ -137,28 +131,21 @@ export interface PredictedOrder {
   updated_at: string;
 }
 
-export interface PositionMeta {
-  symbol: string;
-  regime: EntryRegime;
-  openedAtMs: number;
-  entryPrice: number;
-  peakPrice: number;
-  stopPct: number;
-  targetPct: number;
-  trailAtrMult: number;
-  breakevenArmed: boolean;
-  trimmed: boolean;
-  lastOrderId?: string;
-}
+export type SplitPhase = 'awaiting_entry' | 'leg1_active' | 'full_active' | 'exiting' | 'banked_locked' | 'stopped_locked';
 
 export interface SplitTracker {
-  splitDay: string; // '2026-12-22' or '2026-12-23'
+  splitDay: '2026-12-22' | '2026-12-23';
   openEquity: number;
   peakEquity: number;
   currentEquity: number;
-  ratchetFloorReturn: number | null;
-  haltedUntilMs: number;
-  fillsInSplit: number;
+  closeReturn: number | null;
+  phase: SplitPhase;
+  leg1BtcPrice: number;
+  leg1EnteredAtMs: number;
+  profitFloorArmed: boolean;
+  lockedFloorReturn: number | null;
+  targetWeights: Record<string, number>;
+  exitReason: string | null;
 }
 
 export interface PendingOrderTracker {
@@ -166,13 +153,8 @@ export interface PendingOrderTracker {
   clientOrderId: string;
   symbol: string;
   side: 'buy' | 'sell';
-  intent: 'entry' | 'exit' | 'trim';
-  regime?: EntryRegime;
   limitPrice: number;
   placedAtMs: number;
-  repriceCount: number;
-  urgent: boolean;
-  metaDraft?: Omit<PositionMeta, 'openedAtMs' | 'peakPrice' | 'breakevenArmed'>;
 }
 
 export interface RuntimeState {
@@ -181,10 +163,8 @@ export interface RuntimeState {
   seq: number;
   totalOrdersSubmitted: number;
   totalTaggedOrders: number;
-  knownFillIds: string[];
-  positions: Record<string, PositionMeta>;
   pendingOrders: Record<string, PendingOrderTracker>;
-  cooldowns: Record<string, number>;
   splits: Record<string, SplitTracker>;
+  lastSliceAtMs: Record<string, number>;
   lastTickMs: number;
 }

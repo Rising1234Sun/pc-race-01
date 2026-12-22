@@ -1,8 +1,9 @@
-import { RACE_END_MS, RACE_START_MS, SPLIT_BOUNDARY_MS, UNIVERSE_BY_SYMBOL } from './config.ts';
+import { RACE_END_MS, RACE_START_MS, SPLIT_BOUNDARY_MS } from './config.ts';
 import type { StrategyParams } from './config.ts';
-import type { MicrostructureSnapshot, RuntimeState, SplitTracker } from './types.ts';
+import type { RuntimeState, SplitTracker } from './types.ts';
 
-export interface SplitContext {
+export interface SplitRiskSnapshot {
+  tracker: SplitTracker;
   splitDay: '2026-12-22' | '2026-12-23';
   splitStartMs: number;
   splitEndMs: number;
@@ -10,10 +11,8 @@ export interface SplitContext {
   remainingMs: number;
   splitReturn: number;
   splitPeakReturn: number;
-  splitDrawdownFromPeak: number;
-  ratchetTriggered: boolean;
-  newEntriesBlocked: boolean;
-  exposureScale: number;
+  effectiveArmReturn: number;
+  effectiveFloorReturn: number;
 }
 
 /** Exact annualized MPPM(gamma) matching make.fun / Goetzmann et al. (2007). */
@@ -53,13 +52,20 @@ export function resolveSplitWindow(nowMs: number): {
   };
 }
 
-export function updateSplitRiskContext(
+export function syncSplitRiskState(
   state: RuntimeState,
   equity: number,
   nowMs: number,
   params: StrategyParams,
-): SplitContext {
+): SplitRiskSnapshot {
   const { splitDay, splitStartMs, splitEndMs } = resolveSplitWindow(nowMs);
+
+  // If rolling from Split 1 -> Split 2, finalize Split 1 closeReturn
+  if (splitDay === '2026-12-23' && state.splits['2026-12-22'] && state.splits['2026-12-22'].closeReturn === null) {
+    const s1 = state.splits['2026-12-22'];
+    s1.closeReturn = s1.openEquity > 0 ? (equity - s1.openEquity) / s1.openEquity : 0;
+  }
+
   let tracker: SplitTracker | undefined = state.splits[splitDay];
   if (!tracker) {
     tracker = {
@@ -67,9 +73,14 @@ export function updateSplitRiskContext(
       openEquity: equity,
       peakEquity: equity,
       currentEquity: equity,
-      ratchetFloorReturn: null,
-      haltedUntilMs: 0,
-      fillsInSplit: 0,
+      closeReturn: null,
+      phase: 'awaiting_entry',
+      leg1BtcPrice: 0,
+      leg1EnteredAtMs: 0,
+      profitFloorArmed: false,
+      lockedFloorReturn: null,
+      targetWeights: {},
+      exitReason: null,
     };
     state.splits[splitDay] = tracker;
   }
@@ -82,125 +93,44 @@ export function updateSplitRiskContext(
   const splitReturn = tracker.openEquity > 0 ? (equity - tracker.openEquity) / tracker.openEquity : 0;
   const splitPeakReturn =
     tracker.openEquity > 0 ? (tracker.peakEquity - tracker.openEquity) / tracker.openEquity : 0;
-  const splitDrawdownFromPeak =
-    tracker.peakEquity > 0 ? (equity - tracker.peakEquity) / tracker.peakEquity : 0;
 
-  // Arm profit-lock ratchet once split gain clears threshold
-  let ratchetTriggered = false;
-  if (splitPeakReturn >= params.splitProfitLockStart) {
-    const floor = Math.max(0.0055, splitPeakReturn - params.splitProfitGivebackCap);
-    tracker.ratchetFloorReturn =
-      tracker.ratchetFloorReturn === null ? floor : Math.max(tracker.ratchetFloorReturn, floor);
-    if (splitReturn <= tracker.ratchetFloorReturn) {
-      ratchetTriggered = true;
-      tracker.haltedUntilMs = Math.max(tracker.haltedUntilMs, nowMs + 45 * 60_000);
+  // Split-2 MPPM(gamma=10) symmetry adaptation:
+  // If Split 1 closed weak/red (< +0.10%), aim slightly higher in Split 2 to pull total MPPM firmly positive.
+  // If Split 1 banked green (>= +0.65%), keep our tight +0.75% lock arm so Split 2 locks clean symmetry!
+  let effectiveArmReturn = params.profitArmReturn;
+  let effectiveFloorReturn = params.profitFloorReturn;
+  if (splitDay === '2026-12-23') {
+    const r1 = state.splits['2026-12-22']?.closeReturn ?? 0;
+    if (r1 < 0.001) {
+      effectiveArmReturn = Math.max(params.profitArmReturn, 0.0092);
+      effectiveFloorReturn = Math.max(params.profitFloorReturn, 0.0076);
     }
   }
 
-  const elapsedMs = Math.max(0, nowMs - splitStartMs);
-  const remainingMs = Math.max(0, splitEndMs - nowMs);
-  const nearEndNoEntry = remainingMs <= params.splitNoNewEntryMinutesBeforeEnd * 60_000;
-  const hardBrakeHit = splitReturn <= params.splitHardDrawdownBrake;
-  const inHalt = nowMs < tracker.haltedUntilMs;
-
-  let exposureScale = 1.0;
-  if (splitReturn >= params.splitProfitLockStart) {
-    exposureScale *= 0.48;
-  } else if (splitReturn >= 0.0065) {
-    exposureScale *= 0.72;
-  }
-  if (splitReturn <= params.splitSoftDrawdownBrake) {
-    exposureScale *= 0.50;
+  // Update armed floor ratchet monotonically once peak crosses arm threshold
+  if (splitPeakReturn >= effectiveArmReturn) {
+    tracker.profitFloorArmed = true;
+    const trailW =
+      splitPeakReturn >= params.trailHighPeakThreshold
+        ? params.trailHighWidth
+        : params.trailLowWidth;
+    const candidateFloor = Math.max(effectiveFloorReturn, splitPeakReturn - trailW);
+    tracker.lockedFloorReturn =
+      tracker.lockedFloorReturn === null
+        ? candidateFloor
+        : Math.max(tracker.lockedFloorReturn, candidateFloor);
   }
 
   return {
+    tracker,
     splitDay,
     splitStartMs,
     splitEndMs,
-    elapsedMs,
-    remainingMs,
+    elapsedMs: Math.max(0, nowMs - splitStartMs),
+    remainingMs: Math.max(0, splitEndMs - nowMs),
     splitReturn,
     splitPeakReturn,
-    splitDrawdownFromPeak,
-    ratchetTriggered,
-    newEntriesBlocked: nearEndNoEntry || hardBrakeHit || inHalt || ratchetTriggered,
-    exposureScale,
+    effectiveArmReturn,
+    effectiveFloorReturn,
   };
-}
-
-/**
- * Volatility-targeted, Kraken-depth-aware order notional sizing.
- * Keeps individual position risk balanced under MPPM(gamma=10) and avoids volume_cap rejections.
- */
-export function computePositionNotional(
-  symbol: string,
-  equity: number,
-  availableCash: number,
-  currentGrossNotional: number,
-  snap: MicrostructureSnapshot,
-  splitCtx: SplitContext,
-  macroMomentumAllowed: boolean,
-  params: StrategyParams,
-): number {
-  const spec = UNIVERSE_BY_SYMBOL.get(symbol);
-  if (!spec || equity <= 0 || availableCash <= 0) return 0;
-
-  const baseGrossCap = macroMomentumAllowed
-    ? params.maxGrossExposureNormal
-    : params.maxGrossExposureDefensive;
-  const effectiveGrossCap = baseGrossCap * splitCtx.exposureScale;
-  const remainingGrossBudget = Math.max(0, equity * effectiveGrossCap - currentGrossNotional);
-  if (remainingGrossBudget < params.minOrderNotionalUsd) return 0;
-
-  const atr = Math.max(0.004, snap.atrPct15m);
-  const volTargetNotional = equity * (params.targetVolRiskPerPos / atr) * splitCtx.exposureScale;
-  const perSymbolCap = equity * spec.weightCap * splitCtx.exposureScale;
-  const cashCap = availableCash * 0.94;
-
-  // Liquidity guard: keep entry sensible relative to visible Kraken top-5 ask depth
-  const depthCap = Math.max(params.minOrderNotionalUsd * 2, snap.krakenAskNotional * 3.5);
-
-  const notional = Math.min(
-    volTargetNotional,
-    perSymbolCap,
-    remainingGrossBudget,
-    cashCap,
-    params.maxSingleOrderNotionalUsd,
-    depthCap,
-  );
-  if (notional < params.minOrderNotionalUsd) return 0;
-  return notional;
-}
-
-/**
- * Low-cost compliance scheduler guaranteeing window_fills >= 10 and tagged share >= 80%
- * without ever forcing large low-conviction alpha bets.
- */
-export function needsActivityComplianceFill(
-  windowFills: number,
-  taggedOrders: number,
-  ordersAccepted: number,
-  nowMs: number,
-  splitCtx: SplitContext,
-  hasOpenActivityPos: boolean,
-  params: StrategyParams,
-): boolean {
-  if (hasOpenActivityPos) return false;
-  if (splitCtx.remainingMs <= 30 * 60_000) return false;
-
-  // Check tagged share first (if we ever need more tagged orders to clear 80% comfortably)
-  const taggedShare = ordersAccepted > 0 ? taggedOrders / ordersAccepted : 1;
-  if (ordersAccepted >= 1 && taggedShare < 0.88 && windowFills < params.targetTotalWindowFills) {
-    return true;
-  }
-
-  // Pace schedule over the 24-hour window (each round-trip = 2 fills)
-  const totalElapsedHours = Math.max(0, (nowMs - RACE_START_MS) / 3_600_000);
-  if (totalElapsedHours >= 2.0 && windowFills < 2) return true;
-  if (totalElapsedHours >= 6.0 && windowFills < 4) return true;
-  if (totalElapsedHours >= 10.0 && windowFills < 6) return true;
-  if (totalElapsedHours >= 15.0 && windowFills < 10) return true;
-  if (totalElapsedHours >= 19.0 && windowFills < 12) return true;
-  if (totalElapsedHours >= 21.5 && windowFills < params.targetTotalWindowFills) return true;
-  return false;
 }
