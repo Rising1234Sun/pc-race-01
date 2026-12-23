@@ -63,14 +63,14 @@ export async function runLiveBot(): Promise<void> {
   const exec = new ExecutionEngine(client, params, dryRun, log);
 
   log.info(
-    `Starting Apex Meridian v3 engine | commit8=${commit8} | dryRun=${dryRun} | universe=${UNIVERSE_BY_SYMBOL.size} deep coins | gross=${(params.grossTarget * 100).toFixed(0)}% | hardStop=${(params.positionHardStopPct * 100).toFixed(1)}% | trailArm=+${(params.trailArmPct * 100).toFixed(1)}%`,
+    `Starting Crestline Desk v4 sprint engine | commit8=${commit8} | dryRun=${dryRun} | universe=${UNIVERSE_BY_SYMBOL.size} coins | gross=${(params.grossTarget * 100).toFixed(0)}% | hardStop=${(params.positionHardStopPct * 100).toFixed(1)}% | trailArm=+${(params.trailArmPct * 100).toFixed(1)}%`,
   );
-  log.info('Warming up 5m & 15m candles across 15 deep Kraken crypto pairs...');
+  log.info('Warming up 5m & 15m candles across all 27 Kraken crypto pairs...');
   await feed.warmup();
   feed.start();
 
   await new Promise((r) => setTimeout(r, 3_500));
-  log.info('Live Kraken + Binance feeds active. Entering control loop.');
+  log.info('Live Kraken + Binance feeds active. Entering endgame sprint loop.');
 
   let stopping = false;
   const shutdown = (sig: string) => {
@@ -136,69 +136,9 @@ export async function runLiveBot(): Promise<void> {
 
       const risk = syncSplitRiskState(state, equity, nowMs);
       const tr = risk.tracker;
+      const peakRet = tr.openEquity > 0 ? (tr.peakEquity - tr.openEquity) / tr.openEquity : 0;
 
-      // 0. Fast low-cost Compliance Gate Shield (clears >=10 window_fills in <1m for ~$0.25)
-      //    so cash-waiting during a market-wide flush never risks missing window_fills >= 10.
-      if (!dryRun && windowFills < params.targetMinWindowFills && state.seq < 14 && livePosMap.size <= 1) {
-        const btcSpec = UNIVERSE_BY_SYMBOL.get('BTC-USD');
-        const btcSnap = snapshots.get('BTC-USD');
-        const btcPos = livePosMap.get('BTC-USD');
-        const btcVal = btcPos && btcSnap ? Number(btcPos.qty) * btcSnap.krakenMid : 0;
-        if (btcSpec && btcSnap && !btcSnap.stale && btcVal < 200) {
-          const cid = exec.nextClientOrderId(state);
-          if (btcPos && Number(btcPos.qty) > 0) {
-            const lim = formatPrice(btcSnap.krakenBid * 0.998, btcSpec);
-            log.info(`GATE SHIELD SELL BTC-USD qty=${btcPos.qty.trim()} lim=${lim} id=${cid}`);
-            await client.placeOrder({
-              client_order_id: cid,
-              symbol: 'BTC-USD',
-              asset_class: 'crypto',
-              side: 'sell',
-              type: 'limit',
-              qty: btcPos.qty.trim(),
-              limit_price: lim,
-              position_effect: 'close',
-              time_in_force: 'gtc',
-            });
-          } else {
-            const lim = formatPrice(btcSnap.krakenAsk * 1.002, btcSpec);
-            const qty = formatQty(22 / Number(lim), btcSpec);
-            log.info(`GATE SHIELD BUY BTC-USD qty=${qty} (~$22) lim=${lim} id=${cid}`);
-            await client.placeOrder({
-              client_order_id: cid,
-              symbol: 'BTC-USD',
-              asset_class: 'crypto',
-              side: 'buy',
-              type: 'limit',
-              qty,
-              limit_price: lim,
-              time_in_force: 'gtc',
-            });
-          }
-          state.totalOrdersSubmitted += 1;
-          state.totalTaggedOrders += 1;
-          state.lastTickMs = nowMs;
-          store.save(state);
-          await new Promise((r) => setTimeout(r, 3_000));
-          continue;
-        }
-      }
-
-      // Sweep any stray micro BTC dust left over from gate shield when we are in cash
-      if (!dryRun && livePosMap.size === 1 && livePosMap.has('BTC-USD')) {
-        const btcPos = livePosMap.get('BTC-USD')!;
-        const btcSnap = snapshots.get('BTC-USD');
-        const mv = btcSnap ? Number(btcPos.qty) * btcSnap.krakenMid : 0;
-        if (btcSnap && mv > 0 && mv < 100 && !tr.targetWeights['BTC-USD']) {
-          await exec.stepSellSymbol(state, 'BTC-USD', btcPos, equity, btcSnap, true, 'gate_dust_sweep', nowMs);
-          state.lastTickMs = nowMs;
-          store.save(state);
-          await new Promise((r) => setTimeout(r, 3_000));
-          continue;
-        }
-      }
-
-      // Sync position entry/peak state cleanly with live positions
+      // Sync position entry/peak state cleanly
       const heldSymbols = new Set<string>(livePosMap.keys());
       for (const sym of Object.keys(state.positionStates)) {
         if (!heldSymbols.has(sym)) {
@@ -223,13 +163,20 @@ export async function runLiveBot(): Promise<void> {
         }
       }
 
-      // 1. Mandatory race-end flatten (T-15m before 12:00Z = 19:45 BJ)
+      // 1. Mandatory race-end flatten (T-12m before 12:00Z = 19:48 BJ) OR windfall championship lock!
       const inFinalFlatten = risk.raceRemainingMs <= params.finalFlattenMinutesBeforeRaceEnd * 60_000;
-      if (inFinalFlatten || tr.phase === 'final_locked') {
+      const windfallLockTriggered =
+        peakRet >= params.portfolioWindfallArmPct &&
+        risk.splitReturn <= peakRet - params.portfolioWindfallTrailPct;
+
+      if (inFinalFlatten || windfallLockTriggered || tr.phase === 'final_locked') {
+        const reason = windfallLockTriggered
+          ? `windfall_podium_lock ret=${(risk.splitReturn * 100).toFixed(2)}% pk=${(peakRet * 100).toFixed(2)}%`
+          : 'race_end_flatten';
         if (livePosMap.size > 0) {
           tr.phase = 'final_flattening';
-          tr.exitReason = 'race_end_flatten';
-          await exec.stepFlattenAll(state, livePosMap, equity, snapshots, true, 'race_end_flatten', nowMs);
+          tr.exitReason = reason;
+          await exec.stepFlattenAll(state, livePosMap, equity, snapshots, true, reason, nowMs);
         } else {
           tr.phase = 'final_locked';
           tr.closeReturn = risk.splitReturn;
@@ -239,7 +186,7 @@ export async function runLiveBot(): Promise<void> {
         risk.splitReturn <= params.splitCatastrophePct
       ) {
         tr.phase = 'paused_drawdown';
-        tr.exitReason = `catastrophe tot=${(risk.totalReturn * 100).toFixed(2)}% split=${(risk.splitReturn * 100).toFixed(2)}%`;
+        tr.exitReason = `catastrophe tot=${(risk.totalReturn * 100).toFixed(2)}%`;
         state.portfolioPauseUntilMs = Math.max(state.portfolioPauseUntilMs, nowMs + params.portfolioPauseMs);
         if (livePosMap.size > 0) {
           log.warn(`PORTFOLIO CIRCUIT BREAKER: ${tr.exitReason}`);
@@ -308,7 +255,29 @@ export async function runLiveBot(): Promise<void> {
         }
         tr.targetWeights = targetWeights;
 
-        if (allowNew && Object.keys(targetWeights).length > 0) {
+        // If waiting flat with <12 fills, run micro-fill shield so compliance is always cleared
+        if (!dryRun && windowFills < params.targetMinWindowFills && Object.keys(targetWeights).length === 0 && livePosMap.size === 0 && state.seq < 14) {
+          const btcSpec = UNIVERSE_BY_SYMBOL.get('BTC-USD');
+          const btcSnap = snapshots.get('BTC-USD');
+          if (btcSpec && btcSnap && !btcSnap.stale) {
+            const cid = exec.nextClientOrderId(state);
+            const lim = formatPrice(btcSnap.krakenAsk * 1.002, btcSpec);
+            const qty = formatQty(22 / Number(lim), btcSpec);
+            log.info(`GATE SHIELD BUY BTC-USD qty=${qty} lim=${lim} id=${cid}`);
+            await client.placeOrder({
+              client_order_id: cid,
+              symbol: 'BTC-USD',
+              asset_class: 'crypto',
+              side: 'buy',
+              type: 'limit',
+              qty,
+              limit_price: lim,
+              time_in_force: 'gtc',
+            });
+            state.totalOrdersSubmitted += 1;
+            state.totalTaggedOrders += 1;
+          }
+        } else if (allowNew && Object.keys(targetWeights).length > 0) {
           await exec.stepTowardTargetWeights(
             state,
             targetWeights,
@@ -322,16 +291,15 @@ export async function runLiveBot(): Promise<void> {
 
         if (nowMs - lastHeartbeatMs >= 30_000 || runOnce) {
           lastHeartbeatMs = nowMs;
-          const splitRets = [0, risk.splitReturn]; // Split 1 = 0% for Split-2 entry
-          const estMppm = computeAnnualizedMppm(splitRets);
+          const estMppm = computeAnnualizedMppm([0, risk.splitReturn]);
           const deployedUsd = [...livePosMap.values()].reduce((acc, p) => {
             const px = snapshots.get(p.symbol)?.krakenMid ?? Number(p.mark_price ?? 0);
             return acc + Number(p.qty) * px;
           }, 0);
           const deployedPct = equity > 0 ? (deployedUsd / equity) * 100 : 0;
-          const top3Str = ranked
+          const topStr = ranked
             .slice(0, 4)
-            .map((r) => `${r.symbol.replace('-USD', '')}(1h=${(r.ret1h * 100).toFixed(1)}%,15m=${(r.ret15m * 100).toFixed(1)}%,ofi=${r.ofi60s.toFixed(2)})`)
+            .map((r) => `${r.symbol.replace('-USD', '')}(1h=${(r.ret1h * 100).toFixed(1)}%,4h=${(r.ret4h * 100).toFixed(1)}%)`)
             .join(' ');
           const heldStr = [...livePosMap.entries()]
             .map(([s, p]) => {
@@ -343,7 +311,7 @@ export async function runLiveBot(): Promise<void> {
             })
             .join(',');
           log.info(
-            `HEARTBEAT split=${risk.splitDay} phase=${tr.phase} eq=$${equity.toFixed(2)} sRet=${(risk.splitReturn * 100).toFixed(2)}% dep=${deployedPct.toFixed(1)}% estMPPM=${estMppm.toFixed(2)} fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted} crash=${crash.flushing} held=[${heldStr}] top=[${top3Str}]`,
+            `HEARTBEAT split=${risk.splitDay} phase=${tr.phase} eq=$${equity.toFixed(2)} sRet=${(risk.splitReturn * 100).toFixed(2)}% pk=${(peakRet * 100).toFixed(2)}% dep=${deployedPct.toFixed(1)}% estMPPM=${estMppm.toFixed(2)} fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted} held=[${heldStr}] top=[${topStr}]`,
           );
         }
       }
