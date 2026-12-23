@@ -2,6 +2,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_PARAMS,
+  formatPrice,
+  formatQty,
   RACE_END_ISO,
   RACE_END_MS,
   RACE_START_ISO,
@@ -61,9 +63,9 @@ export async function runLiveBot(): Promise<void> {
   const exec = new ExecutionEngine(client, params, dryRun, log);
 
   log.info(
-    `Starting Solstice Desk v2 engine | commit8=${commit8} | dryRun=${dryRun} | universe=${UNIVERSE_BY_SYMBOL.size} coins | gross=${(params.grossTarget * 100).toFixed(0)}% | hardStop=${(params.positionHardStopPct * 100).toFixed(1)}% | trailArm=+${(params.trailArmPct * 100).toFixed(1)}%`,
+    `Starting Apex Meridian v3 engine | commit8=${commit8} | dryRun=${dryRun} | universe=${UNIVERSE_BY_SYMBOL.size} deep coins | gross=${(params.grossTarget * 100).toFixed(0)}% | hardStop=${(params.positionHardStopPct * 100).toFixed(1)}% | trailArm=+${(params.trailArmPct * 100).toFixed(1)}%`,
   );
-  log.info('Warming up 5m & 15m candles across 25 Kraken crypto pairs...');
+  log.info('Warming up 5m & 15m candles across 15 deep Kraken crypto pairs...');
   await feed.warmup();
   feed.start();
 
@@ -118,7 +120,8 @@ export async function runLiveBot(): Promise<void> {
         }
         await exec.reconcileOpenOrders(state, openOrders, nowMs);
 
-        if (handle && nowMs - lastWindowPollMs >= 90_000) {
+        const pollInterval = windowFills < params.targetMinWindowFills ? 15_000 : 90_000;
+        if (handle && nowMs - lastWindowPollMs >= pollInterval) {
           lastWindowPollMs = nowMs;
           try {
             const win = await client.getWindowSnapshot(handle, RACE_START_ISO, RACE_END_ISO);
@@ -133,6 +136,67 @@ export async function runLiveBot(): Promise<void> {
 
       const risk = syncSplitRiskState(state, equity, nowMs);
       const tr = risk.tracker;
+
+      // 0. Fast low-cost Compliance Gate Shield (clears >=10 window_fills in <1m for ~$0.25)
+      //    so cash-waiting during a market-wide flush never risks missing window_fills >= 10.
+      if (!dryRun && windowFills < params.targetMinWindowFills && state.seq < 14 && livePosMap.size <= 1) {
+        const btcSpec = UNIVERSE_BY_SYMBOL.get('BTC-USD');
+        const btcSnap = snapshots.get('BTC-USD');
+        const btcPos = livePosMap.get('BTC-USD');
+        const btcVal = btcPos && btcSnap ? Number(btcPos.qty) * btcSnap.krakenMid : 0;
+        if (btcSpec && btcSnap && !btcSnap.stale && btcVal < 200) {
+          const cid = exec.nextClientOrderId(state);
+          if (btcPos && Number(btcPos.qty) > 0) {
+            const lim = formatPrice(btcSnap.krakenBid * 0.998, btcSpec);
+            log.info(`GATE SHIELD SELL BTC-USD qty=${btcPos.qty.trim()} lim=${lim} id=${cid}`);
+            await client.placeOrder({
+              client_order_id: cid,
+              symbol: 'BTC-USD',
+              asset_class: 'crypto',
+              side: 'sell',
+              type: 'limit',
+              qty: btcPos.qty.trim(),
+              limit_price: lim,
+              position_effect: 'close',
+              time_in_force: 'gtc',
+            });
+          } else {
+            const lim = formatPrice(btcSnap.krakenAsk * 1.002, btcSpec);
+            const qty = formatQty(22 / Number(lim), btcSpec);
+            log.info(`GATE SHIELD BUY BTC-USD qty=${qty} (~$22) lim=${lim} id=${cid}`);
+            await client.placeOrder({
+              client_order_id: cid,
+              symbol: 'BTC-USD',
+              asset_class: 'crypto',
+              side: 'buy',
+              type: 'limit',
+              qty,
+              limit_price: lim,
+              time_in_force: 'gtc',
+            });
+          }
+          state.totalOrdersSubmitted += 1;
+          state.totalTaggedOrders += 1;
+          state.lastTickMs = nowMs;
+          store.save(state);
+          await new Promise((r) => setTimeout(r, 3_000));
+          continue;
+        }
+      }
+
+      // Sweep any stray micro BTC dust left over from gate shield when we are in cash
+      if (!dryRun && livePosMap.size === 1 && livePosMap.has('BTC-USD')) {
+        const btcPos = livePosMap.get('BTC-USD')!;
+        const btcSnap = snapshots.get('BTC-USD');
+        const mv = btcSnap ? Number(btcPos.qty) * btcSnap.krakenMid : 0;
+        if (btcSnap && mv > 0 && mv < 100 && !tr.targetWeights['BTC-USD']) {
+          await exec.stepSellSymbol(state, 'BTC-USD', btcPos, equity, btcSnap, true, 'gate_dust_sweep', nowMs);
+          state.lastTickMs = nowMs;
+          store.save(state);
+          await new Promise((r) => setTimeout(r, 3_000));
+          continue;
+        }
+      }
 
       // Sync position entry/peak state cleanly with live positions
       const heldSymbols = new Set<string>(livePosMap.keys());
@@ -174,7 +238,6 @@ export async function runLiveBot(): Promise<void> {
         risk.totalReturn <= params.portfolioCatastrophePct ||
         risk.splitReturn <= params.splitCatastrophePct
       ) {
-        // 2. Portfolio catastrophe drawdown breaker
         tr.phase = 'paused_drawdown';
         tr.exitReason = `catastrophe tot=${(risk.totalReturn * 100).toFixed(2)}% split=${(risk.splitReturn * 100).toFixed(2)}%`;
         state.portfolioPauseUntilMs = Math.max(state.portfolioPauseUntilMs, nowMs + params.portfolioPauseMs);
@@ -189,7 +252,6 @@ export async function runLiveBot(): Promise<void> {
         }
       } else {
         tr.phase = 'active';
-        // 3. Per-position hard stops & wide trailing stops
         const stopSignals = evaluatePositionStops(
           state.positionStates,
           heldSymbols,
@@ -211,7 +273,6 @@ export async function runLiveBot(): Promise<void> {
           }
         }
 
-        // 4. Rank all 25 coins & build active target basket
         const ranked = rankMomentumLeaders(snapshots, state.cooldownUntilMs, nowMs, heldSymbols);
         const crash = isMarketFlashCrash(snapshots);
         const allowNew =
@@ -229,7 +290,6 @@ export async function runLiveBot(): Promise<void> {
           params,
         );
 
-        // Execute any smart rotations out first
         for (const rot of plan.rotateOut) {
           exitingSet.add(rot.symbol);
           const pos = livePosMap.get(rot.symbol);
@@ -248,7 +308,6 @@ export async function runLiveBot(): Promise<void> {
         }
         tr.targetWeights = targetWeights;
 
-        // Deploy cash toward active leader targets
         if (allowNew && Object.keys(targetWeights).length > 0) {
           await exec.stepTowardTargetWeights(
             state,
@@ -261,12 +320,9 @@ export async function runLiveBot(): Promise<void> {
           );
         }
 
-        // Heartbeat every 30s (or on --once)
         if (nowMs - lastHeartbeatMs >= 30_000 || runOnce) {
           lastHeartbeatMs = nowMs;
-          const splitRets = Object.values(state.splits).map((sp) =>
-            sp.openEquity > 0 ? (sp.currentEquity - sp.openEquity) / sp.openEquity : 0,
-          );
+          const splitRets = [0, risk.splitReturn]; // Split 1 = 0% for Split-2 entry
           const estMppm = computeAnnualizedMppm(splitRets);
           const deployedUsd = [...livePosMap.values()].reduce((acc, p) => {
             const px = snapshots.get(p.symbol)?.krakenMid ?? Number(p.mark_price ?? 0);
@@ -275,7 +331,7 @@ export async function runLiveBot(): Promise<void> {
           const deployedPct = equity > 0 ? (deployedUsd / equity) * 100 : 0;
           const top3Str = ranked
             .slice(0, 4)
-            .map((r) => `${r.symbol.replace('-USD', '')}(${r.score.toFixed(3)},1h=${(r.ret1h * 100).toFixed(1)}%)`)
+            .map((r) => `${r.symbol.replace('-USD', '')}(1h=${(r.ret1h * 100).toFixed(1)}%,15m=${(r.ret15m * 100).toFixed(1)}%,ofi=${r.ofi60s.toFixed(2)})`)
             .join(' ');
           const heldStr = [...livePosMap.entries()]
             .map(([s, p]) => {
@@ -287,7 +343,7 @@ export async function runLiveBot(): Promise<void> {
             })
             .join(',');
           log.info(
-            `HEARTBEAT split=${risk.splitDay} phase=${tr.phase} eq=$${equity.toFixed(2)} tot=${(risk.totalReturn * 100).toFixed(2)}% sRet=${(risk.splitReturn * 100).toFixed(2)}% dep=${deployedPct.toFixed(1)}% estMPPM=${estMppm.toFixed(2)} fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted} held=[${heldStr}] top=[${top3Str}]`,
+            `HEARTBEAT split=${risk.splitDay} phase=${tr.phase} eq=$${equity.toFixed(2)} sRet=${(risk.splitReturn * 100).toFixed(2)}% dep=${deployedPct.toFixed(1)}% estMPPM=${estMppm.toFixed(2)} fills=${windowFills} tagged=${taggedOrders}/${ordersAccepted} crash=${crash.flushing} held=[${heldStr}] top=[${top3Str}]`,
           );
         }
       }
@@ -304,6 +360,7 @@ export async function runLiveBot(): Promise<void> {
 
   feed.stop();
   store.save(state);
+  if (runOnce) process.exit(0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

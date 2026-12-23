@@ -9,13 +9,14 @@ import type {
 export interface RankedCandidate {
   symbol: string;
   score: number;
+  ret5m: number;
   ret15m: number;
   ret1h: number;
   ret4h: number;
-  ret12h: number;
   atrPct15m: number;
   fromHigh24hPct: number;
   ofi60s: number;
+  aboveEma5m: boolean;
   reason: string;
 }
 
@@ -37,10 +38,10 @@ export function isMarketFlashCrash(snapshots: Map<string, MicrostructureSnapshot
   const btc = snapshots.get('BTC-USD');
   if (!btc || btc.stale) return { flushing: false, reason: 'ok' };
   if (
-    btc.ret1m < -0.004 ||
-    btc.ret5m < -0.008 ||
-    (btc.ret15m < -0.012 && btc.ret5m < -0.002) ||
-    (btc.ret5m < -0.004 && btc.ofi60s < -0.30)
+    btc.ret1m < -0.0035 ||
+    btc.ret5m < -0.0065 ||
+    (btc.ret15m < -0.010 && btc.ret5m < -0.0015) ||
+    (btc.ret5m < -0.003 && btc.ofi60s < -0.25)
   ) {
     return {
       flushing: true,
@@ -51,8 +52,8 @@ export function isMarketFlashCrash(snapshots: Map<string, MicrostructureSnapshot
 }
 
 /**
- * Ranks all 25 liquid crypto coins by volatility-adjusted multi-horizon momentum,
- * order-flow imbalance, and proximity to 24h highs.
+ * Ranks all 15 deep-liquidity Kraken crypto coins strictly by LIVE real-time momentum
+ * (1h + 15m + volatility + order-flow), ignoring stale overnight 12h ghost returns.
  */
 export function rankMomentumLeaders(
   snapshots: Map<string, MicrostructureSnapshot>,
@@ -70,34 +71,29 @@ export function rankMomentumLeaders(
     const cdUntil = cooldownUntilMs[spec.symbol] ?? 0;
     if (!heldSymbols.has(spec.symbol) && nowMs < cdUntil) continue;
 
-    const rawMom =
-      1.75 * snap.ret1h +
-      1.05 * snap.ret4h +
-      0.45 * snap.ret12h +
-      0.55 * snap.ret15m;
-    const volBoost = clamp(snap.atrPct15m / 0.0065, 0.75, 2.5);
+    const rawMom = 2.6 * snap.ret1h + 1.8 * snap.ret15m + 0.35 * snap.ret4h;
+    const volBoost = clamp(snap.atrPct15m / 0.0065, 0.75, 2.3);
     const flowBoost =
       1 +
-      0.14 * clamp(snap.ofi60s, -1, 1) +
+      0.16 * clamp(snap.ofi60s, -1, 1) +
       0.08 * clamp(snap.krakenDepthImbalance, -1, 1);
-    const highProx =
-      snap.fromHigh24hPct >= -0.035 ? 1.15 : snap.fromHigh24hPct >= -0.07 ? 1.0 : 0.85;
-    const trendPenalty =
-      snap.krakenMid < snap.emaSlow5m * 0.992 && snap.ret1h < 0 ? 0.7 : 1.0;
+    const aboveEma5m = snap.krakenMid >= snap.emaFast5m * 0.999;
+    const trendMult = aboveEma5m ? 1.1 : 0.75;
 
-    const score = rawMom * volBoost * flowBoost * highProx * trendPenalty;
+    const score = rawMom * volBoost * flowBoost * trendMult;
 
     ranked.push({
       symbol: spec.symbol,
       score,
+      ret5m: snap.ret5m,
       ret15m: snap.ret15m,
       ret1h: snap.ret1h,
       ret4h: snap.ret4h,
-      ret12h: snap.ret12h,
       atrPct15m: snap.atrPct15m,
       fromHigh24hPct: snap.fromHigh24hPct,
       ofi60s: snap.ofi60s,
-      reason: `sc=${score.toFixed(4)} r1h=${(snap.ret1h * 100).toFixed(2)}% r4h=${(snap.ret4h * 100).toFixed(2)}% atr=${(snap.atrPct15m * 100).toFixed(2)}% fHi=${(snap.fromHigh24hPct * 100).toFixed(1)}%`,
+      aboveEma5m,
+      reason: `sc=${score.toFixed(4)} r15m=${(snap.ret15m * 100).toFixed(2)}% r1h=${(snap.ret1h * 100).toFixed(2)}% ofi=${snap.ofi60s.toFixed(2)}`,
     });
   }
 
@@ -106,8 +102,7 @@ export function rankMomentumLeaders(
 }
 
 /**
- * Evaluates per-position wide hard stop and uncapped dynamic trailing stop.
- * Never arms below +4.0% so trends are not shaken out on routine 1%-2% pullbacks.
+ * Evaluates per-position fast hard stop (-2.5%) and wide uncapped trailing stop (arms at +2.8%).
  */
 export function evaluatePositionStops(
   positionStates: Record<string, PositionRiskState>,
@@ -129,7 +124,6 @@ export function evaluatePositionStops(
     const drawdownFromPeak =
       ps.peakPrice > 0 ? (snap.krakenMid - ps.peakPrice) / ps.peakPrice : 0;
 
-    // 1. Hard stop from entry
     if (gain <= params.positionHardStopPct) {
       exits.push({
         symbol: sym,
@@ -140,8 +134,7 @@ export function evaluatePositionStops(
       continue;
     }
 
-    // 2. Endgame lock (final 90m of race if solidly up >= +3.0%)
-    if (inEndgame && peakGain >= 0.03 && drawdownFromPeak <= -params.trailWidthEndgame) {
+    if (inEndgame && peakGain >= 0.02 && drawdownFromPeak <= -params.trailWidthEndgame) {
       exits.push({
         symbol: sym,
         urgent: true,
@@ -151,7 +144,6 @@ export function evaluatePositionStops(
       continue;
     }
 
-    // 3. Wide uncapped runner trailing stop (only arms >= +4.0%)
     if (peakGain >= params.trailArmPct) {
       let trailW = params.trailWidthBase;
       if (peakGain >= params.trailMonsterGainThreshold) {
@@ -174,7 +166,8 @@ export function evaluatePositionStops(
 }
 
 /**
- * Selects concentrated Top-3 high-volatility leaders with anti-churn rotation discipline.
+ * Selects concentrated Top-2 real-time positive breakout leaders.
+ * Stays cleanly in 100% cash whenever NO coin has genuine live 1h + 15m positive momentum.
  */
 export function selectPortfolioPlan(
   ranked: RankedCandidate[],
@@ -186,27 +179,17 @@ export function selectPortfolioPlan(
   params: StrategyParams,
 ): { allocations: TargetAllocation[]; rotateOut: PositionExitSignal[] } {
   const rankBySym = new Map(ranked.map((r) => [r.symbol, r]));
-  const eligibleNew = ranked.filter((c) => {
-    const sn = snapshots.get(c.symbol);
-    const notDumpingNow = !sn || (sn.ret5m > -0.008 && sn.ret1m > -0.004);
-    return (
-      notDumpingNow &&
-      c.score > 0.005 &&
-      c.ret15m > -0.015 &&
-      c.ret1h > -0.012 &&
-      (c.ret4h > -0.005 || c.ret1h > 0.008)
-    );
-  });
 
-  // Fallback if market is mild positive grind without big 4h winners
-  const pool =
-    eligibleNew.length > 0
-      ? eligibleNew
-      : ranked.filter((c) => {
-          const sn = snapshots.get(c.symbol);
-          const notDumpingNow = !sn || (sn.ret5m > -0.006 && sn.ret1m > -0.003);
-          return notDumpingNow && c.score > 0.001 && c.ret15m > -0.008 && c.ret1h > -0.006;
-        });
+  // Strict real-time positive momentum qualification (NEVER buys red falling knives!)
+  const qualified = ranked.filter(
+    (c) =>
+      c.score > 0.008 &&
+      c.ret1h >= params.minEntryRet1h &&
+      c.ret15m >= params.minEntryRet15m &&
+      c.ret5m >= params.minEntryRet5m &&
+      c.aboveEma5m &&
+      c.ofi60s >= params.minEntryOfi60s,
+  );
 
   const kept: string[] = [];
   const rotateOut: PositionExitSignal[] = [];
@@ -218,23 +201,22 @@ export function selectPortfolioPlan(
     const heldMs = ps ? nowMs - ps.enteredAtMs : 0;
     const gain = ps && snap && ps.entryPrice > 0 ? (snap.krakenMid - ps.entryPrice) / ps.entryPrice : 0;
 
-    // Respect minimum hold time to prevent fee-bleed churning
     if (heldMs < params.minHoldBeforeRotateMs || !allowNewEntries) {
       kept.push(sym);
       continue;
     }
 
-    const bestChallenger = pool.find((c) => !heldSymbols.has(c.symbol));
+    const bestChallenger = qualified.find((c) => !heldSymbols.has(c.symbol));
     if (bestChallenger && curRank) {
       const clearlyDominated =
-        bestChallenger.score > Math.max(0.015, curRank.score * params.rotateScoreRatio) &&
+        bestChallenger.score > Math.max(0.02, curRank.score * params.rotateScoreRatio) &&
         bestChallenger.ret1h >= curRank.ret1h + params.rotateMinRet1hEdge &&
-        bestChallenger.ret15m > 0.004;
+        bestChallenger.ret15m >= 0.004;
       const stalledHolding =
-        heldMs >= 45 * 60_000 &&
-        curRank.ret1h < -0.015 &&
-        gain < 0.005 &&
-        bestChallenger.ret1h >= 0.020;
+        heldMs >= 40 * 60_000 &&
+        curRank.ret1h < -0.01 &&
+        gain < 0.004 &&
+        bestChallenger.ret1h >= 0.015;
 
       if (clearlyDominated || stalledHolding) {
         rotateOut.push({
@@ -249,14 +231,13 @@ export function selectPortfolioPlan(
     kept.push(sym);
   }
 
-  // Build selected basket up to maxHoldings (3)
   const chosen: RankedCandidate[] = [];
   for (const sym of kept) {
     const r = rankBySym.get(sym);
     if (r) chosen.push(r);
   }
   if (allowNewEntries) {
-    for (const c of pool) {
+    for (const c of qualified) {
       if (chosen.length >= params.maxHoldings) break;
       if (chosen.some((x) => x.symbol === c.symbol)) continue;
       chosen.push(c);
@@ -268,36 +249,26 @@ export function selectPortfolioPlan(
     return { allocations: [], rotateOut };
   }
 
-  // Assign concentrated tournament weights (52% / 28% / 16%) respecting per-coin maxWeight caps
+  // Concentrate cleanly: if 1 coin breaks out -> up to maxWeight (55%); if 2 -> 55% + 40% = 95%
   const rawWeights: number[] = chosen.map((_, idx) => {
-    if (chosen.length === 1) return params.grossTarget;
-    if (chosen.length === 2) return idx === 0 ? params.grossTarget * 0.62 : params.grossTarget * 0.38;
-    return params.slotWeights[idx] ?? 0.16;
+    if (chosen.length === 1) return Math.min(params.grossTarget, 0.55);
+    return params.slotWeights[idx] ?? 0.40;
   });
 
-  // Cap by spec.maxWeight and redistribute surplus cleanly across other chosen coins
   const weights = rawWeights.map((w, i) => {
-    const cap = UNIVERSE_BY_SYMBOL.get(chosen[i].symbol)?.maxWeight ?? 0.35;
+    const cap = UNIVERSE_BY_SYMBOL.get(chosen[i].symbol)?.maxWeight ?? 0.45;
     return Math.min(w, cap);
   });
-  let totalW = weights.reduce((a, b) => a + b, 0);
-  if (totalW < params.grossTarget - 1e-4) {
+
+  // If 2 coins are chosen and capped slightly under grossTarget, redistribute surplus
+  if (chosen.length >= 2) {
+    const totalW = weights.reduce((a, b) => a + b, 0);
     let deficit = params.grossTarget - totalW;
     for (let i = 0; i < chosen.length && deficit > 1e-4; i++) {
-      const cap = UNIVERSE_BY_SYMBOL.get(chosen[i].symbol)?.maxWeight ?? 0.35;
-      const room = Math.max(0, cap - weights[i]);
-      const add = Math.min(room, deficit);
+      const cap = UNIVERSE_BY_SYMBOL.get(chosen[i].symbol)?.maxWeight ?? 0.45;
+      const add = Math.min(Math.max(0, cap - weights[i]), deficit);
       weights[i] += add;
       deficit -= add;
-    }
-    // If all 3 coins were capped below grossTarget, add a 4th liquid runner to utilize full capital
-    if (deficit > 0.04 && allowNewEntries) {
-      const fourth = pool.find((c) => !chosen.some((x) => x.symbol === c.symbol));
-      if (fourth) {
-        const cap = UNIVERSE_BY_SYMBOL.get(fourth.symbol)?.maxWeight ?? 0.25;
-        chosen.push(fourth);
-        weights.push(Math.min(cap, deficit));
-      }
     }
   }
 
